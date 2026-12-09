@@ -54,6 +54,7 @@ use workspace::{
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
     },
+    notifications::NotifyResultExt as _,
     register_serializable_item,
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
@@ -194,16 +195,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let local = action.local;
-        let working_directory = default_working_directory(workspace, cx);
-        TerminalPanel::add_center_terminal(workspace, window, cx, move |project, cx| {
-            if local {
-                project.create_local_terminal(cx)
-            } else {
-                project.create_terminal_shell(working_directory, cx)
-            }
-        })
-        .detach_and_log_err(cx);
+        TerminalPanel::add_center_terminal_shell(workspace, action.local, window, cx);
     }
 
     pub fn new(
@@ -1827,8 +1819,9 @@ impl Item for TerminalView {
         }) else {
             return Task::ready(None);
         };
+        let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let terminal = terminal.await.log_err()?;
+            let terminal = terminal.await.notify_workspace_async_err(workspace, cx)?;
             this.update_in(cx, |this, window, cx| {
                 cx.new(|cx| {
                     TerminalView::new(
