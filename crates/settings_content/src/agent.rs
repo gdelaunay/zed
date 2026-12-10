@@ -789,8 +789,8 @@ impl From<&str> for LanguageModelProviderSetting {
     }
 }
 
-/// An ACP extension: a program placed in front of every external agent, that observes
-/// (`read`) or intercepts (`intercept`) the ACP flow.
+/// An ACP extension: a program placed in front of every external agent, that observes (`read`),
+/// acts on (`act`) or intercepts (`intercept`) the ACP flow.
 #[with_fallible_options]
 #[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct AcpExtensionSettingsContent {

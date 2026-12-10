@@ -1,5 +1,5 @@
-//! ACP extensions: programs placed in front of every external agent, which observe (`read`) or
-//! intercept (`intercept`) its ACP flow, using ACP only. Declared in the `acp_extensions` user
+//! ACP extensions: programs placed in front of every external agent, which observe (`read`), act
+//! on (`act`) or intercept (`intercept`) its ACP flow, using ACP only. Declared in the `acp_extensions` user
 //! setting; listing an extension there is the user's consent to its declared level.
 //!
 //! For each connection, every enabled extension gets its own instance. Its client port is its
@@ -94,7 +94,7 @@ fn read_manifest(path: &Path) -> Result<(String, Level)> {
     let level = match manifest.level.as_str() {
         "read" => Level::Read,
         "intercept" => Level::Intercept,
-        "act" => anyhow::bail!("{}: level act is not supported yet", manifest.id),
+        "act" => Level::Act,
         other => anyhow::bail!("{}: unknown level {other}", manifest.id),
     };
     Ok((manifest.id, level))
