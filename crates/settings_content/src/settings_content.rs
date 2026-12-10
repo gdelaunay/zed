@@ -377,6 +377,8 @@ pub struct SettingsContent {
     pub agent_servers: Option<AllAgentServersSettings>,
     /// ACP extensions, in order: intercepting extensions are chained in this order.
     pub acp_extensions: Option<Vec<AcpExtensionSettingsContent>>,
+    /// URL of the ACP registry, which lists agents and ACP extensions.
+    pub acp_registry_url: Option<String>,
 
     /// Configuration of audio in Zed.
     pub audio: Option<AudioSettingsContent>,
@@ -577,7 +579,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
-        agent_servers, acp_extensions, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
+        agent_servers, acp_extensions, acp_registry_url, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,

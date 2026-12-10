@@ -12,12 +12,24 @@ use gpui::{
 };
 use http_client::{AsyncBody, HttpClient, StatusCode};
 use serde::Deserialize;
-use settings::Settings as _;
+use settings::{RegisterSetting, Settings};
 use util::ResultExt;
 
 use crate::{AgentId, DisableAiSettings};
 
-const REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+#[derive(Clone, Debug, RegisterSetting)]
+pub struct AcpRegistrySettings {
+    pub url: String,
+}
+
+impl Settings for AcpRegistrySettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self {
+            url: content.acp_registry_url.clone().unwrap_or_default(),
+        }
+    }
+}
+
 const REFRESH_THROTTLE_DURATION: Duration = Duration::from_secs(60 * 60);
 // Bound the full request lifecycle, including response body reads; the shared
 // HTTP client only has a connect timeout.
@@ -105,6 +117,26 @@ impl RegistryAgent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryExtensionLevel {
+    Read,
+    Act,
+    Intercept,
+}
+
+/// An ACP extension from the registry, distributed like an agent.
+#[derive(Clone, Debug)]
+pub struct RegistryExtension {
+    pub level: RegistryExtensionLevel,
+    pub distribution: RegistryAgent,
+}
+
+impl RegistryExtension {
+    pub fn id(&self) -> &AgentId {
+        self.distribution.id()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RegistryTargetConfig {
     pub archive: String,
@@ -122,6 +154,7 @@ pub struct AgentRegistryStore {
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
     agents: Vec<RegistryAgent>,
+    extensions: Vec<RegistryExtension>,
     is_fetching: bool,
     fetch_error: Option<SharedString>,
     pending_refresh: Option<Task<()>>,
@@ -172,6 +205,7 @@ impl AgentRegistryStore {
             fs,
             http_client: http_client::FakeHttpClient::with_404_response(),
             agents,
+            extensions: Vec::new(),
             is_fetching: false,
             fetch_error: None,
             pending_refresh: None,
@@ -189,6 +223,10 @@ impl AgentRegistryStore {
 
     pub fn agents(&self) -> &[RegistryAgent] {
         &self.agents
+    }
+
+    pub fn extensions(&self) -> &[RegistryExtension] {
+        &self.extensions
     }
 
     pub fn agent(&self, id: &AgentId) -> Option<&RegistryAgent> {
@@ -223,11 +261,12 @@ impl AgentRegistryStore {
         let fs = self.fs.clone();
         let http_client = self.http_client.clone();
         let executor = cx.background_executor().clone();
+        let url = AcpRegistrySettings::get_global(cx).url.clone();
 
         self.pending_refresh = Some(cx.spawn(async move |this, cx| {
-            let result = match fetch_registry_index(http_client.clone(), &executor).await {
+            let result = match fetch_registry_index(http_client.clone(), &url, &executor).await {
                 Ok(data) => {
-                    build_registry_agents(
+                    build_registry(
                         fs.clone(),
                         http_client,
                         data.index,
@@ -247,8 +286,9 @@ impl AgentRegistryStore {
                 this.pending_refresh = None;
                 this.is_fetching = false;
                 match result {
-                    Ok(agents) => {
+                    Ok((agents, extensions)) => {
                         this.agents = agents;
+                        this.extensions = extensions;
                         this.fetch_error = None;
                     }
                     Err(error) => {
@@ -282,6 +322,7 @@ impl AgentRegistryStore {
             fs: fs.clone(),
             http_client,
             agents: Vec::new(),
+            extensions: Vec::new(),
             is_fetching: false,
             fetch_error: None,
             pending_refresh: None,
@@ -317,11 +358,12 @@ impl AgentRegistryStore {
                 serde_json::from_slice(&bytes).context("parsing cached registry")?;
 
             let executor = cx.background_executor().clone();
-            let agents =
-                build_registry_agents(fs, http_client, index, bytes, false, &executor).await?;
+            let (agents, extensions) =
+                build_registry(fs, http_client, index, bytes, false, &executor).await?;
 
             this.update(cx, |this, cx| {
                 this.agents = agents;
+                this.extensions = extensions;
                 cx.notify();
             })?;
 
@@ -338,12 +380,12 @@ struct RegistryFetchResult {
 
 async fn fetch_registry_index(
     http_client: Arc<dyn HttpClient>,
+    url: &str,
     executor: &BackgroundExecutor,
 ) -> Result<RegistryFetchResult> {
-    let (status, body) =
-        fetch_url_body(http_client, REGISTRY_URL, REGISTRY_FETCH_TIMEOUT, executor)
-            .await
-            .context("fetching ACP registry")?;
+    let (status, body) = fetch_url_body(http_client, url, REGISTRY_FETCH_TIMEOUT, executor)
+        .await
+        .context("fetching ACP registry")?;
 
     if status.is_client_error() {
         let text = String::from_utf8_lossy(body.as_slice());
@@ -360,14 +402,14 @@ async fn fetch_registry_index(
     })
 }
 
-async fn build_registry_agents(
+async fn build_registry(
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
     index: RegistryIndex,
     raw_body: Vec<u8>,
     update_cache: bool,
     executor: &BackgroundExecutor,
-) -> Result<Vec<RegistryAgent>> {
+) -> Result<(Vec<RegistryAgent>, Vec<RegistryExtension>)> {
     let cache_dir = registry_cache_dir();
     fs.create_dir(&cache_dir).await?;
 
@@ -377,106 +419,169 @@ async fn build_registry_agents(
     }
 
     let icons_dir = cache_dir.join("icons");
+    let extension_icons_dir = icons_dir.join("extensions");
     if update_cache {
-        fs.create_dir(&icons_dir).await?;
+        fs.create_dir(&extension_icons_dir).await?;
     }
 
     let current_platform_keys = current_platform_keys().await;
-    let icon_paths = resolve_icon_paths(
-        &index.agents,
-        &icons_dir,
-        update_cache,
-        fs.clone(),
-        http_client.clone(),
-        executor,
-    )
-    .await;
+    let extension_entries: Vec<&RegistryEntry> = index
+        .extensions
+        .iter()
+        .map(|extension| &extension.entry)
+        .collect();
+    let (icon_paths, extension_icon_paths) = futures::join!(
+        resolve_icon_paths(
+            index.agents.iter().collect(),
+            "",
+            &icons_dir,
+            update_cache,
+            fs.clone(),
+            http_client.clone(),
+            executor,
+        ),
+        resolve_icon_paths(
+            extension_entries,
+            "extensions/",
+            &extension_icons_dir,
+            update_cache,
+            fs.clone(),
+            http_client.clone(),
+            executor,
+        ),
+    );
 
-    let mut agents = Vec::new();
-    for (entry, icon_path) in index.agents.into_iter().zip(icon_paths) {
-        let metadata = RegistryAgentMetadata {
-            id: AgentId::new(entry.id),
-            name: entry.name.into(),
-            description: entry.description.into(),
-            version: entry.version.into(),
-            repository: entry.repository.map(Into::into),
-            website: entry.website.map(Into::into),
-            license_url: entry.license_url.map(Into::into),
-            icon_path,
-        };
-
-        let binary_agent = entry.distribution.binary.as_ref().and_then(|binary| {
-            if binary.is_empty() {
-                return None;
-            }
-
-            let mut targets = HashMap::default();
-            for (platform, target) in binary.iter() {
-                targets.insert(
-                    platform.clone(),
-                    RegistryTargetConfig {
-                        archive: target.archive.clone(),
-                        cmd: target.cmd.clone(),
-                        args: target.args.clone(),
-                        sha256: target.sha256.clone(),
-                        env: target.env.clone(),
-                    },
-                );
-            }
-
-            let supports_current_platform = current_platform_keys
-                .iter()
-                .any(|platform_key| targets.contains_key(*platform_key));
-
-            Some(RegistryBinaryAgent {
-                metadata: metadata.clone(),
-                targets,
-                supports_current_platform,
-            })
-        });
-
-        let npx_agent = entry.distribution.npx.as_ref().map(|npx| RegistryNpxAgent {
-            metadata: metadata.clone(),
-            package: npx.package.clone().into(),
-            args: npx.args.clone(),
-            env: npx.env.clone(),
-        });
-
-        let agent = match (binary_agent, npx_agent) {
-            (Some(binary_agent), Some(npx_agent)) => {
-                if binary_agent.supports_current_platform {
-                    RegistryAgent::Binary(binary_agent)
-                } else {
-                    RegistryAgent::Npx(npx_agent)
+    let agents = index
+        .agents
+        .into_iter()
+        .zip(icon_paths)
+        .filter_map(|(entry, icon_path)| {
+            build_registry_entry(entry, icon_path, current_platform_keys)
+        })
+        .collect();
+    let extensions = index
+        .extensions
+        .into_iter()
+        .zip(extension_icon_paths)
+        .filter_map(|(extension, icon_path)| {
+            let level = match extension.level.as_str() {
+                "read" => RegistryExtensionLevel::Read,
+                "act" => RegistryExtensionLevel::Act,
+                "intercept" => RegistryExtensionLevel::Intercept,
+                other => {
+                    log::warn!(
+                        "ACP registry extension {} has an unknown level {other}",
+                        extension.entry.id
+                    );
+                    return None;
                 }
-            }
-            (Some(binary_agent), None) => RegistryAgent::Binary(binary_agent),
-            (None, Some(npx_agent)) => RegistryAgent::Npx(npx_agent),
-            (None, None) => continue,
-        };
+            };
+            let distribution =
+                build_registry_entry(extension.entry, icon_path, current_platform_keys)?;
+            Some(RegistryExtension {
+                level,
+                distribution,
+            })
+        })
+        .collect();
 
-        agents.push(agent);
-    }
-
-    Ok(agents)
+    Ok((agents, extensions))
 }
 
+/// An entry with the distribution that best fits this platform, if it has one.
+fn build_registry_entry(
+    entry: RegistryEntry,
+    icon_path: Option<SharedString>,
+    current_platform_keys: &[&str],
+) -> Option<RegistryAgent> {
+    let metadata = RegistryAgentMetadata {
+        id: AgentId::new(entry.id),
+        name: entry.name.into(),
+        description: entry.description.into(),
+        version: entry.version.into(),
+        repository: entry.repository.map(Into::into),
+        website: entry.website.map(Into::into),
+        license_url: entry.license_url.map(Into::into),
+        icon_path,
+    };
+
+    let binary_agent = entry.distribution.binary.as_ref().and_then(|binary| {
+        if binary.is_empty() {
+            return None;
+        }
+
+        let mut targets = HashMap::default();
+        for (platform, target) in binary.iter() {
+            targets.insert(
+                platform.clone(),
+                RegistryTargetConfig {
+                    archive: target.archive.clone(),
+                    cmd: target.cmd.clone(),
+                    args: target.args.clone(),
+                    sha256: target.sha256.clone(),
+                    env: target.env.clone(),
+                },
+            );
+        }
+
+        let supports_current_platform = current_platform_keys
+            .iter()
+            .any(|platform_key| targets.contains_key(*platform_key));
+
+        Some(RegistryBinaryAgent {
+            metadata: metadata.clone(),
+            targets,
+            supports_current_platform,
+        })
+    });
+
+    let npx_agent = entry.distribution.npx.as_ref().map(|npx| RegistryNpxAgent {
+        metadata: metadata.clone(),
+        package: npx.package.clone().into(),
+        args: npx.args.clone(),
+        env: npx.env.clone(),
+    });
+
+    match (binary_agent, npx_agent) {
+        (Some(binary_agent), Some(npx_agent)) => {
+            if binary_agent.supports_current_platform {
+                Some(RegistryAgent::Binary(binary_agent))
+            } else {
+                Some(RegistryAgent::Npx(npx_agent))
+            }
+        }
+        (Some(binary_agent), None) => Some(RegistryAgent::Binary(binary_agent)),
+        (None, Some(npx_agent)) => Some(RegistryAgent::Npx(npx_agent)),
+        (None, None) => None,
+    }
+}
+
+/// `directory`: where the entries live in the registry repository, for relative icon paths.
 async fn resolve_icon_paths(
-    entries: &[RegistryEntry],
+    entries: Vec<&RegistryEntry>,
+    directory: &str,
     icons_dir: &Path,
     update_cache: bool,
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
     executor: &BackgroundExecutor,
 ) -> Vec<Option<SharedString>> {
-    join_all(entries.iter().map(|entry| {
+    join_all(entries.into_iter().map(|entry| {
         let fs = fs.clone();
         let http_client = http_client.clone();
         async move {
-            resolve_icon_path(entry, icons_dir, update_cache, fs, http_client, executor)
-                .await
-                .log_err()
-                .flatten()
+            resolve_icon_path(
+                entry,
+                directory,
+                icons_dir,
+                update_cache,
+                fs,
+                http_client,
+                executor,
+            )
+            .await
+            .log_err()
+            .flatten()
         }
     }))
     .await
@@ -484,20 +589,22 @@ async fn resolve_icon_paths(
 
 async fn resolve_icon_path(
     entry: &RegistryEntry,
+    directory: &str,
     icons_dir: &Path,
     update_cache: bool,
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
     executor: &BackgroundExecutor,
 ) -> Result<Option<SharedString>> {
-    let icon_url = resolve_icon_url(entry);
+    let icon_url = resolve_icon_url(entry, directory);
     let Some(icon_url) = icon_url else {
         return Ok(None);
     };
 
     let icon_path = icons_dir.join(format!("{}.svg", entry.id));
     if update_cache && !fs.is_file(&icon_path).await {
-        if let Err(error) = download_icon(fs.clone(), http_client, &icon_url, entry, executor).await
+        if let Err(error) =
+            download_icon(fs.clone(), http_client, &icon_url, &icon_path, executor).await
         {
             log::warn!(
                 "Failed to download ACP registry icon for {}: {error:#}",
@@ -519,23 +626,20 @@ async fn download_icon(
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
     icon_url: &str,
-    entry: &RegistryEntry,
+    icon_path: &Path,
     executor: &BackgroundExecutor,
 ) -> Result<()> {
     let (status, body) =
         fetch_url_body(http_client, icon_url, REGISTRY_ICON_FETCH_TIMEOUT, executor)
             .await
-            .with_context(|| format!("fetching icon for {}", entry.id))?;
+            .with_context(|| format!("fetching icon {icon_url}"))?;
 
     if status.is_client_error() {
         let text = String::from_utf8_lossy(body.as_slice());
         bail!("icon status error {}, response: {text:?}", status.as_u16());
     }
 
-    let icon_path = registry_cache_dir()
-        .join("icons")
-        .join(format!("{}.svg", entry.id));
-    fs.write(&icon_path, &body).await?;
+    fs.write(icon_path, &body).await?;
     Ok(())
 }
 
@@ -571,7 +675,7 @@ async fn fetch_url_body(
     })?
 }
 
-fn resolve_icon_url(entry: &RegistryEntry) -> Option<String> {
+fn resolve_icon_url(entry: &RegistryEntry, directory: &str) -> Option<String> {
     let icon = entry.icon.as_ref()?;
     if icon.starts_with("https://") || icon.starts_with("http://") {
         return Some(icon.to_string());
@@ -579,7 +683,7 @@ fn resolve_icon_url(entry: &RegistryEntry) -> Option<String> {
 
     let relative_icon = icon.trim_start_matches("./");
     Some(format!(
-        "https://raw.githubusercontent.com/agentclientprotocol/registry/main/{}/{relative_icon}",
+        "https://raw.githubusercontent.com/agentclientprotocol/registry/main/{directory}{}/{relative_icon}",
         entry.id
     ))
 }
@@ -627,6 +731,15 @@ struct RegistryIndex {
     #[serde(rename = "version")]
     _version: String,
     agents: Vec<RegistryEntry>,
+    #[serde(default)]
+    extensions: Vec<RegistryExtensionEntry>,
+}
+
+#[derive(Deserialize)]
+struct RegistryExtensionEntry {
+    #[serde(flatten)]
+    entry: RegistryEntry,
+    level: String,
 }
 
 #[derive(Deserialize)]
@@ -678,6 +791,51 @@ struct RegistryNpxDistribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extensions_are_read_with_their_level() {
+        let index: RegistryIndex = serde_json::from_value(serde_json::json!({
+            "version": "1.0.0",
+            "agents": [],
+            "extensions": [
+                {
+                    "id": "trace",
+                    "name": "Trace",
+                    "version": "1.0.0",
+                    "description": "Records the flow",
+                    "icon": "./icon.svg",
+                    "level": "read",
+                    "distribution": { "npx": { "package": "trace" } },
+                },
+                {
+                    "id": "future",
+                    "name": "Future",
+                    "version": "1.0.0",
+                    "description": "Unknown level",
+                    "level": "rewrite",
+                    "distribution": { "npx": { "package": "future" } },
+                },
+            ],
+        }))
+        .expect("valid index");
+        let [trace, future] = index.extensions.as_slice() else {
+            panic!("expected two extensions");
+        };
+        assert_eq!(trace.entry.id, "trace");
+        assert_eq!(trace.level, "read");
+        assert_eq!(future.level, "rewrite");
+        assert_eq!(
+            resolve_icon_url(&trace.entry, "extensions/").as_deref(),
+            Some(
+                "https://raw.githubusercontent.com/agentclientprotocol/registry/main/extensions/trace/icon.svg"
+            )
+        );
+
+        let without: RegistryIndex =
+            serde_json::from_value(serde_json::json!({ "version": "1.0.0", "agents": [] }))
+                .expect("valid index");
+        assert!(without.extensions.is_empty());
+    }
 
     #[test]
     fn test_platform_keys() {
