@@ -3046,9 +3046,9 @@
   // Configures agent servers available in the agent panel.
   "agent_servers": {},
   // ACP extensions applied to every external agent, in order. Each entry, from the ACP registry:
-  // { "registry": "extension-id", "level": "read", "env": {}, "enabled": true, "stall_timeout": 30 }
+  // { "registry": "extension-id", "level": "read", "env": {}, "enabled": true, "stall_timeout": 30, "fail_closed": false }
   // or local:
-  // { "manifest": "/path/to/acp-extension.json", "command": "/path/to/extension", "args": [], "env": {}, "enabled": true, "stall_timeout": 30 }
+  // { "manifest": "/path/to/acp-extension.json", "command": "/path/to/extension", "args": [], "env": {}, "enabled": true, "stall_timeout": 30, "fail_closed": false }
   "acp_extensions": [],
   // URL of the ACP registry, which lists agents and ACP extensions.
   "acp_registry_url": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",

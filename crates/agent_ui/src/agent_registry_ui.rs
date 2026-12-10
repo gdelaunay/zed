@@ -19,9 +19,9 @@ use project::{AgentRegistryStore, RegistryAgent, RegistryExtension, RegistryExte
 use settings::{AcpExtensionSettingsContent, Settings, SettingsStore, update_settings_file};
 use theme_settings::ThemeSettings;
 use ui::{
-    ButtonStyle, Chip, ListItem, ListItemSpacing, Modal, ModalHeader, ScrollableHandle, Section,
-    Switch, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
-    Tooltip, WithScrollbar, prelude::*,
+    ButtonStyle, Checkbox, Chip, ListItem, ListItemSpacing, Modal, ModalHeader, ScrollableHandle,
+    Section, Switch, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle,
+    ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -55,6 +55,7 @@ struct InstalledExtension {
     enabled: bool,
     /// The level the user consented to.
     consented: Option<RegistryExtensionLevel>,
+    fail_closed: bool,
 }
 
 /// What the user consents to for an extension.
@@ -221,6 +222,7 @@ impl AgentRegistryPage {
                     InstalledExtension {
                         enabled: entry.enabled,
                         consented: level.as_deref().and_then(RegistryExtensionLevel::parse),
+                        fail_closed: entry.fail_closed,
                     },
                 )),
                 AcpExtensionSource::Local { .. } => None,
@@ -541,11 +543,48 @@ impl AgentRegistryPage {
                     }))
                     .into_any_element()
             }
-            (None, Some(InstalledExtension { enabled, .. })) => {
+            (
+                None,
+                Some(InstalledExtension {
+                    enabled,
+                    fail_closed,
+                    ..
+                }),
+            ) => {
                 let fs = <dyn Fs>::global(cx);
                 let toggle_id = id.clone();
+                let fail_closed_id = id.clone();
                 h_flex()
                     .gap_2()
+                    .when(
+                        extension.level == RegistryExtensionLevel::Intercept,
+                        |this| {
+                            this.child(
+                                Checkbox::new(
+                                    SharedString::from(format!("fail-closed-extension-{id}")),
+                                    fail_closed.into(),
+                                )
+                                .label("Close the connection if it fails")
+                                .label_size(LabelSize::Small)
+                                .on_click({
+                                    let fs = fs.clone();
+                                    move |state, _, cx| {
+                                        let id = fail_closed_id.clone();
+                                        let fail_closed = state == &ToggleState::Selected;
+                                        update_settings_file(fs.clone(), cx, move |settings, _| {
+                                            for entry in
+                                                settings.acp_extensions.iter_mut().flatten()
+                                            {
+                                                if entry.registry.as_deref() == Some(id.as_str()) {
+                                                    entry.fail_closed = Some(fail_closed);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }),
+                            )
+                        },
+                    )
                     .child(
                         Switch::new(
                             SharedString::from(format!("enable-extension-{id}")),
@@ -663,6 +702,7 @@ impl AgentRegistryPage {
                         env: Default::default(),
                         enabled: None,
                         stall_timeout: None,
+                        fail_closed: None,
                     });
                 }
             }

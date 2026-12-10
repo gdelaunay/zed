@@ -818,6 +818,11 @@ pub struct AcpExtensionSettingsContent {
     ///
     /// Default: 30
     pub stall_timeout: Option<u64>,
+    /// Whether the connection closes when this intercepting extension fails, instead of going
+    /// on without it.
+    ///
+    /// Default: false
+    pub fail_closed: Option<bool>,
 }
 
 #[with_fallible_options]

@@ -62,6 +62,8 @@ pub struct AcpExtensionSettings {
     pub env: HashMap<String, String>,
     pub enabled: bool,
     pub stall_timeout: Duration,
+    /// Intercepting only: the connection closes when the extension fails (§9.6).
+    pub fail_closed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +147,7 @@ impl Settings for AcpExtensionsSettings {
                         stall_timeout: entry
                             .stall_timeout
                             .map_or(STALL_TIMEOUT, Duration::from_secs),
+                        fail_closed: entry.fail_closed.unwrap_or(false),
                     })
                 })
                 .collect(),
@@ -480,7 +483,10 @@ pub(super) fn wrap(
                 Err(error) => {
                     let label = entry.label();
                     log::warn!("ACP extension {label} not started: {error:#}");
-                    not_started.push(label);
+                    not_started.push(NotStarted {
+                        id: label,
+                        fail_closed: entry.fail_closed,
+                    });
                 }
             }
         }
@@ -535,6 +541,7 @@ struct Pending {
     endpoint: port::Endpoint,
     queued: Arc<AtomicUsize>,
     stall_timeout: Duration,
+    fail_closed: bool,
 }
 
 /// An instance's process, and the installation it runs from, kept until it is killed.
@@ -622,6 +629,7 @@ fn launch(
         endpoint,
         queued,
         stall_timeout: entry.stall_timeout,
+        fail_closed: entry.fail_closed && level == Level::Intercept,
     })
 }
 
@@ -636,6 +644,13 @@ struct Instance {
     /// Bytes sent to the writers and not written yet.
     queued: Arc<AtomicUsize>,
     stall_timeout: Duration,
+    fail_closed: bool,
+}
+
+/// An extension that did not start.
+struct NotStarted {
+    id: String,
+    fail_closed: bool,
 }
 
 /// Waits for every instance to connect to its agent port, before the first message (§9.2).
@@ -643,7 +658,7 @@ struct Instance {
 async fn connect_all(
     pending: Vec<Pending>,
     executor: &BackgroundExecutor,
-) -> (Vec<(Instance, Lines, Lines)>, Vec<String>) {
+) -> (Vec<(Instance, Lines, Lines)>, Vec<NotStarted>) {
     let connections = pending.into_iter().map(|pending| async move {
         let connection = pending
             .endpoint
@@ -658,13 +673,17 @@ async fn connect_all(
                     writers: [Some(pending.stdin), Some(connection.writer)],
                     queued: pending.queued,
                     stall_timeout: pending.stall_timeout,
+                    fail_closed: pending.fail_closed,
                 },
                 pending.stdout,
                 connection.lines,
             )),
             Err(error) => {
                 log::warn!("ACP extension {} not started: {error:#}", pending.id);
-                Err(pending.id)
+                Err(NotStarted {
+                    id: pending.id,
+                    fail_closed: pending.fail_closed,
+                })
             }
         }
     });
@@ -703,6 +722,8 @@ struct Connection {
     /// `None` once the client is done: the agent's input is then closed.
     to_agent: Option<mpsc::UnboundedSender<String>>,
     to_host: mpsc::UnboundedSender<HostEvent>,
+    /// Why the connection closes: a fail-closed extension failed.
+    closing: Option<String>,
 }
 
 impl Connection {
@@ -774,9 +795,17 @@ impl Connection {
             return Vec::new();
         }
         let instance = &mut self.instances[index];
-        log::warn!("ACP extension {} bypassed: {reason}", instance.id);
         instance.writers = [None, None];
         instance.process = None;
+        if instance.fail_closed {
+            log::error!(
+                "ACP extension {} {reason}: closing the connection",
+                instance.id
+            );
+            self.closing = Some(format!("{} {reason}", instance.id));
+            return Vec::new();
+        }
+        log::warn!("ACP extension {} bypassed: {reason}", instance.id);
         self.router.fail(index, now)
     }
 }
@@ -784,7 +813,7 @@ impl Connection {
 /// Routes the flow until the agent's output ends.
 async fn run(
     instances: Vec<(Instance, Lines, Lines)>,
-    not_started: Vec<String>,
+    not_started: Vec<NotStarted>,
     edges: Edges,
     executor: BackgroundExecutor,
 ) {
@@ -842,12 +871,16 @@ async fn run(
         to_client,
         to_agent: Some(to_agent),
         to_host,
+        closing: None,
     };
-    for id in not_started {
-        connection.router.not_started(id);
+    for extension in not_started {
+        if extension.fail_closed {
+            connection.closing = Some(format!("{} did not start", extension.id));
+        }
+        connection.router.not_started(extension.id);
     }
     let mut agent_lines = agent_lines.fuse();
-    loop {
+    while connection.closing.is_none() {
         let now = Instant::now();
         let outputs = futures::select_biased! {
             line = agent_lines.next() => match line {
@@ -885,5 +918,13 @@ async fn run(
             },
         };
         connection.dispatch(outputs, now);
+    }
+    // Fail-closed: the client sees the connection end; dropping the edges closes the agent's
+    // input and kills the instances.
+    if let Some(reason) = connection.closing {
+        let error = io::Error::other(format!(
+            "ACP extension {reason}, which closes the connection"
+        ));
+        connection.to_client.unbounded_send(Err(error)).ok();
     }
 }
