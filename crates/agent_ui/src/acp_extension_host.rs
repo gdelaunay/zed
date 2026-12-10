@@ -1,23 +1,23 @@
-//! The `_zed.dev/` methods Zed offers ACP extensions: opening a thread in its project, and
-//! starting one with the agent of the extension's connection.
+//! The `_zed.dev/` methods Zed offers ACP extensions: listing the threads of every agent,
+//! opening a thread in its project, and starting one with the agent of the extension's
+//! connection.
 
 use crate::thread_metadata_store::ThreadMetadataStore;
 use crate::{Agent, AgentPanel, AgentThreadSource, NewExternalAgentThread};
+use acp_thread::ThreadStatus;
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::AcpExtensionHostRequest;
 use anyhow::{Context as _, Result, anyhow};
+use collections::HashMap;
 use gpui::{App, Entity, Task, WindowHandle};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use util::path_list::PathList;
 use workspace::{MultiWorkspace, Workspace};
 
 pub(crate) fn init(cx: &mut App) {
-    agent_servers::set_acp_extension_host(
-        |request, cx| Task::ready(handle(request, cx).map(|()| json!({}))),
-        cx,
-    );
+    agent_servers::set_acp_extension_host(|request, cx| Task::ready(handle(request, cx)), cx);
 }
 
 #[derive(Deserialize)]
@@ -32,8 +32,9 @@ struct NewThreadParams {
     cwd: Option<PathBuf>,
 }
 
-fn handle(request: AcpExtensionHostRequest, cx: &mut App) -> Result<()> {
+fn handle(request: AcpExtensionHostRequest, cx: &mut App) -> Result<Value> {
     match request.method.as_str() {
+        "list_threads" => Ok(json!({ "threads": list_threads(cx) })),
         "open_thread" => {
             let params: OpenThreadParams = serde_json::from_value(request.params)?;
             let (thread_id, agent_id, folders) = ThreadMetadataStore::try_global(cx)
@@ -119,12 +120,12 @@ fn find_workspace(
         })
 }
 
-/// Brings the workspace and its agent panel to the front, then acts on the panel.
+/// Brings the workspace and its agent panel to the front, then acts on the panel. Answers `{}`.
 fn in_agent_panel(
     target: Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)>,
     act: impl FnOnce(&mut AgentPanel, &mut gpui::Window, &mut gpui::Context<AgentPanel>),
     cx: &mut App,
-) -> Result<()> {
+) -> Result<Value> {
     let (window, workspace) = target.context("no open window for this project")?;
     window.update(cx, |multi_workspace, window, cx| {
         multi_workspace.activate(workspace.clone(), None, window, cx);
@@ -135,7 +136,71 @@ fn in_agent_panel(
                 .panel::<AgentPanel>(cx)
                 .context("no agent panel")?;
             panel.update(cx, |panel, cx| act(panel, window, cx));
-            anyhow::Ok(())
+            anyhow::Ok(json!({}))
         })
     })?
+}
+
+/// Every thread with a session, of every agent, with the state of those loaded in an agent panel.
+fn list_threads(cx: &App) -> Vec<Value> {
+    let Some(store) = ThreadMetadataStore::try_global(cx) else {
+        return Vec::new();
+    };
+    let statuses = loaded_thread_statuses(cx);
+    store
+        .read(cx)
+        .entries()
+        .filter_map(|metadata| {
+            let session_id = metadata.session_id.as_ref()?;
+            let status = statuses.get(session_id).copied().unwrap_or("not_loaded");
+            Some(json!({
+                "sessionId": session_id,
+                "agentId": metadata.agent_id.as_ref(),
+                "title": metadata.title(),
+                "folders": metadata.folder_paths().paths(),
+                "createdAt": metadata.created_at,
+                "updatedAt": metadata.updated_at,
+                "archived": metadata.archived,
+                "status": status,
+            }))
+        })
+        .collect()
+}
+
+/// The state of the threads loaded in the agent panels, by session.
+fn loaded_thread_statuses(cx: &App) -> HashMap<acp_v2::SessionId, &'static str> {
+    let mut statuses = HashMap::default();
+    let windows = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>());
+    for window in windows {
+        let Ok(multi_workspace) = window.read(cx) else {
+            continue;
+        };
+        for workspace in multi_workspace.workspaces() {
+            let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+                continue;
+            };
+            for conversation_view in panel.read(cx).conversation_views() {
+                let conversation_view = conversation_view.read(cx);
+                let Some(thread_view) = conversation_view.root_thread_view() else {
+                    continue;
+                };
+                let thread = thread_view.read(cx).thread.read(cx);
+                let status = if conversation_view.root_thread_is_waiting_for_input(cx) {
+                    "waiting_for_input"
+                } else if thread.had_error() {
+                    "error"
+                } else {
+                    match thread.status() {
+                        ThreadStatus::Generating => "running",
+                        ThreadStatus::Idle | ThreadStatus::Unconfirmed => "idle",
+                    }
+                };
+                statuses.insert(thread.session_id().clone(), status);
+            }
+        }
+    }
+    statuses
 }

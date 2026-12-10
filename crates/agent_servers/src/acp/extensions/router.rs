@@ -79,7 +79,7 @@ const ROUTER_ID_PREFIX: &str = "acp-ext:";
 /// Methods Zed offers extensions, as `_zed.dev/<method>` requests toward the client, advertised
 /// in `clientCapabilities._meta`.
 pub(crate) const HOST_METHOD_PREFIX: &str = "_zed.dev/";
-pub(crate) const HOST_METHODS: [&str; 2] = ["open_thread", "new_thread"];
+pub(crate) const HOST_METHODS: [&str; 3] = ["list_threads", "open_thread", "new_thread"];
 const HOST_METHODS_META_KEY: &str = "zed.dev/methods";
 /// Contests remembered at most: a client that never answers would otherwise grow them forever.
 const MAX_CONTESTS: usize = 1000;
@@ -1384,7 +1384,7 @@ mod tests {
         };
         assert_eq!(
             parse(sent)["params"]["clientCapabilities"]["_meta"],
-            json!({ "terminal_output": true, "zed.dev/methods": ["open_thread", "new_thread"] })
+            json!({ "terminal_output": true, "zed.dev/methods": ["list_threads", "open_thread", "new_thread"] })
         );
     }
 
