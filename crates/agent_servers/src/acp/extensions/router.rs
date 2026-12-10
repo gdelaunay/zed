@@ -43,12 +43,29 @@ pub(crate) enum Output {
         port: Port,
         line: String,
     },
+    /// A request for Zed itself, to one of the methods it offers extensions. Its response comes
+    /// back through [`Router::from_client`].
+    ToHost(String),
+    /// An `act` instance's prompt reached the flow: a turn Zed did not start.
+    TurnStarted {
+        session_id: Value,
+    },
+    /// The agent answered that prompt.
+    TurnEnded {
+        session_id: Value,
+        stop_reason: Option<String>,
+    },
 }
 
 /// Requests toward the client that the client puts to the user, the same in ACP v1 and v2: the
 /// only ones an `act` extension may answer.
 const USER_ANSWERED: [&str; 2] = ["session/request_permission", "elicitation/create"];
 const ROUTER_ID_PREFIX: &str = "acp-ext:";
+/// Methods Zed offers extensions, as `_zed.dev/<method>` requests toward the client, advertised
+/// in `clientCapabilities._meta`.
+pub(crate) const HOST_METHOD_PREFIX: &str = "_zed.dev/";
+pub(crate) const HOST_METHODS: [&str; 2] = ["open_thread", "new_thread"];
+const HOST_METHODS_META_KEY: &str = "zed.dev/methods";
 /// Contests remembered at most: a client that never answers would otherwise grow them forever.
 const MAX_CONTESTS: usize = 1000;
 
@@ -124,6 +141,25 @@ impl Message {
     }
 }
 
+/// Zed's `initialize`, with the methods it offers extensions added to its capabilities.
+fn advertise_host_methods(message: Message) -> Message {
+    let Some(mut object) = message.object.clone() else {
+        return message;
+    };
+    let meta = object
+        .get_mut("params")
+        .and_then(Value::as_object_mut)
+        .and_then(|params| params.get_mut("clientCapabilities"))
+        .and_then(Value::as_object_mut)
+        .map(|capabilities| capabilities.entry("_meta").or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut);
+    let Some(meta) = meta else {
+        return message;
+    };
+    meta.insert(HOST_METHODS_META_KEY.into(), json!(HOST_METHODS));
+    Message::from_value(Value::Object(object))
+}
+
 fn key(id: &Value) -> String {
     id.to_string()
 }
@@ -187,6 +223,8 @@ struct Authored {
     original_id: Value,
     /// Where the response goes back.
     port: Port,
+    /// The session of a `session/prompt`: a turn.
+    turn: Option<Value>,
 }
 
 pub(crate) struct Router {
@@ -244,6 +282,9 @@ impl Router {
         match message.kind() {
             Kind::Request if message.method() == Some("initialize") => {
                 self.initialize_id = Some(message.key());
+                let message = advertise_host_methods(message);
+                self.toward_agent(message, 0, None, now, &mut out);
+                return out;
             }
             Kind::Response => {
                 if let Some(contest) = self.contests.get(&message.key()) {
@@ -503,6 +544,17 @@ impl Router {
                 }
                 if let Some(request) = self.take_authored(&message_key, Port::Agent) {
                     // The agent answered an `act` instance's request.
+                    if let Some(session_id) = request.turn.clone() {
+                        let stop_reason = message
+                            .object
+                            .as_ref()
+                            .and_then(|object| object.get("result")?.get("stopReason")?.as_str())
+                            .map(str::to_string);
+                        out.push(Output::TurnEnded {
+                            session_id,
+                            stop_reason,
+                        });
+                    }
                     self.copy(Port::Agent, &message, Some(request.instance), out);
                     self.to_author(&request, message.with_id(request.original_id.clone()), out);
                     return;
@@ -561,7 +613,15 @@ impl Router {
         }
         let author = author.or_else(|| self.author_of(Port::Client, &message));
         self.copy(Port::Agent, &message, author, out);
-        out.push(Output::ToClient(message.line));
+        let for_host = message.kind() == Kind::Request
+            && message
+                .method()
+                .is_some_and(|method| method.starts_with(HOST_METHOD_PREFIX));
+        out.push(if for_host {
+            Output::ToHost(message.line)
+        } else {
+            Output::ToClient(message.line)
+        });
     }
 
     /// Tap copies, as delivered: toward the agent on the client port, toward the client on the
@@ -659,6 +719,13 @@ impl Router {
             }
             Kind::Request => {
                 let id = self.router_id(index, Port::Agent, &message);
+                let turn = self
+                    .authored
+                    .get(&key(&id))
+                    .and_then(|request| request.turn.clone());
+                if let Some(session_id) = turn {
+                    out.push(Output::TurnStarted { session_id });
+                }
                 self.toward_agent(message.with_id(id), 0, None, now, out);
             }
             Kind::Notification => {
@@ -769,6 +836,9 @@ impl Router {
         self.sequence += 1;
         let id = Value::String(format!("{ROUTER_ID_PREFIX}{index}:{}", self.sequence));
         let original_id = message.id().cloned().unwrap_or_default();
+        let turn = (message.method() == Some("session/prompt"))
+            .then(|| message.param("sessionId").cloned())
+            .flatten();
         self.router_ids
             .insert((index, port, key(&original_id)), id.clone());
         self.authored.insert(
@@ -777,6 +847,7 @@ impl Router {
                 instance: index,
                 original_id,
                 port,
+                turn,
             },
         );
         id
@@ -1251,6 +1322,65 @@ mod tests {
         assert_eq!(
             router.from_client(response(1), now),
             [Output::ToAgent(response(1))]
+        );
+    }
+
+    #[test]
+    fn zed_advertises_its_methods_in_initialize() {
+        let mut router = router(&[Level::Read]);
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": { "protocolVersion": 1, "clientCapabilities": { "_meta": { "terminal_output": true } } },
+        });
+        let outputs = router.from_client(initialize.to_string(), Instant::now());
+        let [_, Output::ToAgent(sent)] = outputs.as_slice() else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(
+            parse(sent)["params"]["clientCapabilities"]["_meta"],
+            json!({ "terminal_output": true, "zed.dev/methods": ["open_thread", "new_thread"] })
+        );
+    }
+
+    #[test]
+    fn requests_for_zed_are_served_by_the_host() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let outputs =
+            router.from_instance(0, Port::Client, request(3, "_zed.dev/open_thread"), now);
+        let [Output::ToHost(sent)] = outputs.as_slice() else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(
+            router.from_client(response(parse(sent)["id"].clone()), now),
+            [to_instance(0, Port::Client, &response(3))]
+        );
+    }
+
+    #[test]
+    fn act_prompts_are_reported_as_turns() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let prompt = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/prompt",
+            "params": { "sessionId": "s", "prompt": [] },
+        });
+        let outputs = router.from_instance(0, Port::Agent, prompt.to_string(), now);
+        let [Output::TurnStarted { session_id }, Output::ToAgent(sent)] = outputs.as_slice() else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(session_id, &json!("s"));
+        let answer = json!({ "jsonrpc": "2.0", "id": parse(sent)["id"], "result": { "stopReason": "end_turn" } });
+        assert_eq!(
+            router.from_agent(answer.to_string(), now)[0],
+            Output::TurnEnded {
+                session_id: json!("s"),
+                stop_reason: Some("end_turn".into())
+            }
         );
     }
 

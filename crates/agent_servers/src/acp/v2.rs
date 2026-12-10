@@ -243,7 +243,19 @@ impl AcpV2Connection {
             outgoing,
             stderr,
             debug_log,
+            extension_host,
         } = transport::spawn_stdio(&project, command, cx)?;
+        // v2 agents report their activity, including the turns extensions start.
+        cx.spawn({
+            let agent_id = agent_id.clone();
+            let project = project.downgrade();
+            async move |cx| {
+                extension_host
+                    .serve(agent_id, project, |_, _, _| {}, cx)
+                    .await;
+            }
+        })
+        .detach();
         let mut child = transport::OwnedChild(child);
         let status = child.exit_status(installation_lease);
         let stderr_task = cx

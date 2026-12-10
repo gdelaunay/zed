@@ -8008,6 +8008,64 @@ impl AcpThread {
         }
     }
 
+    /// A prompt turn that an ACP extension started on this session, seen in the flow rather than
+    /// submitted by Zed. Where the agent does not report its activity, it is tracked like Zed's
+    /// own turns, so that the thread shows it running and can stop it. `stop_reason` resolves
+    /// when the agent answers the prompt.
+    pub fn track_external_turn(
+        &mut self,
+        stop_reason: oneshot::Receiver<acp_v1::StopReason>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uses_reported_activity() || self.running_turn.is_some() {
+            return;
+        }
+        self.turn_id += 1;
+        let turn_id = self.turn_id;
+        let first_entry_index = self.entries.len().saturating_sub(1);
+        self.running_turn = Some(RunningTurn {
+            id: turn_id,
+            first_entry_index,
+            send_task: cx.spawn(async move |this, cx| {
+                let stop_reason = stop_reason
+                    .await
+                    .ok()
+                    .and_then(|reason| stop_reason_from_v1(&reason));
+                this.update(cx, |this, cx| {
+                    // Stopping the thread already took the turn.
+                    if !this
+                        .running_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.id == turn_id)
+                    {
+                        return;
+                    }
+                    this.running_turn.take();
+                    this.flush_streaming_text(cx);
+                    this.shrink_message_source_capacity(first_entry_index);
+                    this.set_foreground_state(
+                        acp_v2::StateUpdate::Idle(
+                            acp_v2::IdleStateUpdate::new().stop_reason(stop_reason.clone()),
+                        ),
+                        cx,
+                    );
+                    cx.emit(AcpThreadEvent::StatusChanged);
+                    cx.emit(AcpThreadEvent::Stopped {
+                        activity_generation: this.activity.generation(),
+                        activity_duration: this.activity.duration(),
+                        stop_reason,
+                    });
+                })
+                .log_err();
+            }),
+        });
+        self.set_foreground_state(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            cx,
+        );
+        cx.emit(AcpThreadEvent::StatusChanged);
+    }
+
     /// Asks the agent to stop one tool call, without cancelling the rest of the session's work.
     pub fn cancel_tool_call(
         &self,

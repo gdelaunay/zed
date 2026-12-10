@@ -592,9 +592,36 @@ impl AcpConnection {
             outgoing,
             stderr,
             debug_log,
+            extension_host,
         } = transport::spawn_stdio(&project, command, cx)?;
         let mut child = transport::OwnedChild(child);
-        let sessions = Rc::new(RefCell::new(HashMap::default()));
+        let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> =
+            Rc::new(RefCell::new(HashMap::default()));
+
+        // v1 agents do not report their activity: Zed tracks the turns extensions start itself.
+        cx.spawn({
+            let sessions = sessions.clone();
+            let agent_id = agent_id.clone();
+            let project = project.downgrade();
+            async move |cx| {
+                let track_turn = move |session_id: &str, stop_reason, cx: &mut AsyncApp| {
+                    let session_id = acp_v2::SessionId::new(session_id);
+                    let thread = sessions
+                        .borrow()
+                        .get(&session_id)
+                        .map(|session| session.thread.clone());
+                    if let Some(thread) = thread {
+                        thread
+                            .update(cx, |thread, cx| thread.track_external_turn(stop_reason, cx))
+                            .log_err();
+                    }
+                };
+                extension_host
+                    .serve(agent_id, project, track_turn, cx)
+                    .await;
+            }
+        })
+        .detach();
 
         let (release_channel, version): (Option<&str>, String) = cx.update(|cx| {
             (

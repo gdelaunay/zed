@@ -12,21 +12,27 @@ mod router;
 
 use super::debug_log::{AcpDebugLog, AcpDebugMessageDirection};
 use super::transport::OwnedChild;
+use agent_client_protocol::v1::schema as acp_v1;
 use anyhow::{Context as _, Result};
 use collections::HashMap;
 use futures::{
-    AsyncBufReadExt as _, AsyncWriteExt as _, Sink, SinkExt as _, StreamExt as _, channel::mpsc,
-    io::BufReader, stream::BoxStream,
+    AsyncBufReadExt as _, AsyncWriteExt as _, Sink, SinkExt as _, StreamExt as _,
+    channel::{mpsc, oneshot},
+    io::BufReader,
+    stream::BoxStream,
 };
-use gpui::{AsyncApp, BackgroundExecutor};
+use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, Global, Task, WeakEntity};
+use project::{AgentId, Project};
 use router::{Level, Output, Port, Router};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use settings::{RegisterSetting, Settings};
 use std::{
     io,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -103,15 +109,137 @@ fn read_manifest(path: &Path) -> Result<(String, Level)> {
 pub(super) type Lines = BoxStream<'static, io::Result<String>>;
 pub(super) type LineSink = Pin<Box<dyn Sink<String, Error = io::Error> + Send>>;
 
+/// A request an extension sends to one of the `_zed.dev/` methods Zed offers.
+pub struct AcpExtensionHostRequest {
+    /// The agent of the connection the extension instance belongs to.
+    pub agent_id: AgentId,
+    pub project: WeakEntity<Project>,
+    /// The method, without its `_zed.dev/` prefix.
+    pub method: String,
+    pub params: Value,
+}
+
+type HostHandler = Rc<dyn Fn(AcpExtensionHostRequest, &mut App) -> Task<Result<Value>>>;
+
+struct GlobalAcpExtensionHost(HostHandler);
+
+impl Global for GlobalAcpExtensionHost {}
+
+/// Sets what serves the extensions' requests to Zed, which lives above this crate.
+pub fn set_acp_extension_host(
+    handler: impl Fn(AcpExtensionHostRequest, &mut App) -> Task<Result<Value>> + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(GlobalAcpExtensionHost(Rc::new(handler)));
+}
+
+/// What the extensions of a connection ask of Zed itself.
+enum HostEvent {
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    TurnStarted {
+        session_id: String,
+    },
+    TurnEnded {
+        session_id: String,
+        stop_reason: Option<String>,
+    },
+}
+
+/// The extensions' side of a connection, for Zed itself: what they ask, and where Zed answers.
+pub(super) struct Host {
+    events: mpsc::UnboundedReceiver<HostEvent>,
+    responses: mpsc::UnboundedSender<String>,
+}
+
+impl Host {
+    fn closed() -> Self {
+        Self {
+            events: mpsc::unbounded().1,
+            responses: mpsc::unbounded().0,
+        }
+    }
+
+    /// Serves the extensions' requests to Zed and reports the turns they start, until the
+    /// connection ends. `track_turn` gets each turn's session and its stop reason, once known.
+    pub(super) async fn serve(
+        mut self,
+        agent_id: AgentId,
+        project: WeakEntity<Project>,
+        track_turn: impl Fn(&str, oneshot::Receiver<acp_v1::StopReason>, &mut AsyncApp),
+        cx: &mut AsyncApp,
+    ) {
+        let mut turns = HashMap::<String, oneshot::Sender<acp_v1::StopReason>>::default();
+        while let Some(event) = self.events.next().await {
+            match event {
+                HostEvent::Request { id, method, params } => {
+                    if !router::HOST_METHODS.contains(&method.as_str()) {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" },
+                        });
+                        self.responses.unbounded_send(response.to_string()).ok();
+                        continue;
+                    }
+                    let request = AcpExtensionHostRequest {
+                        agent_id: agent_id.clone(),
+                        project: project.clone(),
+                        method,
+                        params,
+                    };
+                    let task = cx.update(|cx| match cx.try_global::<GlobalAcpExtensionHost>() {
+                        Some(host) => (host.0.clone())(request, cx),
+                        None => Task::ready(Err(anyhow::anyhow!("unknown method"))),
+                    });
+                    let responses = self.responses.clone();
+                    cx.background_spawn(async move {
+                        let response = match task.await {
+                            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                            Err(error) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32603, "message": format!("{error:#}") },
+                            }),
+                        };
+                        responses.unbounded_send(response.to_string()).ok();
+                    })
+                    .detach();
+                }
+                HostEvent::TurnStarted { session_id } => {
+                    let (sender, receiver) = oneshot::channel();
+                    turns.insert(session_id.clone(), sender);
+                    track_turn(&session_id, receiver, cx);
+                }
+                HostEvent::TurnEnded {
+                    session_id,
+                    stop_reason,
+                } => {
+                    if let Some(sender) = turns.remove(&session_id) {
+                        let stop_reason = stop_reason
+                            .and_then(|reason| serde_json::from_value(Value::String(reason)).ok())
+                            .unwrap_or(acp_v1::StopReason::EndTurn);
+                        sender.send(stop_reason).ok();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Puts the enabled extensions between the client and the agent's line streams. Returns the
-/// streams the client uses; they are the agent's own when no extension is enabled.
+/// streams the client uses, which are the agent's own when no extension is enabled, and what
+/// the extensions ask of Zed.
 pub(super) fn wrap(
     incoming: Lines,
     outgoing: LineSink,
     cwd: Option<PathBuf>,
     debug_log: AcpDebugLog,
     cx: &AsyncApp,
-) -> (Lines, LineSink) {
+) -> (Lines, LineSink, Host) {
     let entries: Vec<_> = cx.update(|cx| {
         AcpExtensionsSettings::get_global(cx)
             .0
@@ -121,7 +249,7 @@ pub(super) fn wrap(
             .collect()
     });
     if entries.is_empty() {
-        return (incoming, outgoing);
+        return (incoming, outgoing, Host::closed());
     }
     let executor = cx.background_executor().clone();
     let pending: Vec<_> = entries
@@ -135,20 +263,48 @@ pub(super) fn wrap(
 
     let (client_tx, client_rx) = mpsc::unbounded::<String>();
     let (to_client, from_router) = mpsc::unbounded::<io::Result<String>>();
+    let (to_host, host_events) = mpsc::unbounded::<HostEvent>();
+    let (host_responses_tx, host_responses) = mpsc::unbounded::<String>();
+    let host = Host {
+        events: host_events,
+        responses: host_responses_tx,
+    };
     executor
         .spawn({
             let executor = executor.clone();
             async move {
                 let instances = connect_all(pending, &executor).await;
-                run(
-                    instances, incoming, outgoing, client_rx, to_client, executor,
-                )
-                .await;
+                let edges = Edges {
+                    agent_lines: incoming,
+                    agent_sink: outgoing,
+                    client_lines: client_rx,
+                    to_client,
+                    host_responses,
+                    to_host,
+                };
+                run(instances, edges, executor).await;
             }
         })
         .detach();
     let outgoing = client_tx.sink_map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
-    (from_router.boxed(), Box::pin(outgoing))
+    (from_router.boxed(), Box::pin(outgoing), host)
+}
+
+/// A request for Zed, as the router emits it.
+fn host_request(line: &str) -> Option<HostEvent> {
+    let Value::Object(mut message) = serde_json::from_str(line).ok()? else {
+        return None;
+    };
+    let method = message
+        .get("method")?
+        .as_str()?
+        .strip_prefix(router::HOST_METHOD_PREFIX)?
+        .to_string();
+    Some(HostEvent::Request {
+        id: message.remove("id")?,
+        method,
+        params: message.remove("params").unwrap_or(Value::Null),
+    })
 }
 
 /// An instance started, waiting for it to connect to its agent port.
@@ -292,12 +448,24 @@ enum Event {
     Tick,
 }
 
+/// The router's surroundings: the agent, the client, and Zed itself.
+struct Edges {
+    agent_lines: Lines,
+    agent_sink: LineSink,
+    client_lines: mpsc::UnboundedReceiver<String>,
+    to_client: mpsc::UnboundedSender<io::Result<String>>,
+    /// Zed's responses to the requests it serves, which enter like the client's.
+    host_responses: mpsc::UnboundedReceiver<String>,
+    to_host: mpsc::UnboundedSender<HostEvent>,
+}
+
 struct Connection {
     router: Router,
     instances: Vec<Instance>,
     to_client: mpsc::UnboundedSender<io::Result<String>>,
     /// `None` once the client is done: the agent's input is then closed.
     to_agent: Option<mpsc::UnboundedSender<String>>,
+    to_host: mpsc::UnboundedSender<HostEvent>,
 }
 
 impl Connection {
@@ -307,6 +475,29 @@ impl Connection {
             match output {
                 Output::ToClient(line) => {
                     self.to_client.unbounded_send(Ok(line)).ok();
+                }
+                Output::ToHost(line) => {
+                    if let Some(request) = host_request(&line) {
+                        self.to_host.unbounded_send(request).ok();
+                    }
+                }
+                Output::TurnStarted { session_id } => {
+                    if let Value::String(session_id) = session_id {
+                        let event = HostEvent::TurnStarted { session_id };
+                        self.to_host.unbounded_send(event).ok();
+                    }
+                }
+                Output::TurnEnded {
+                    session_id,
+                    stop_reason,
+                } => {
+                    if let Value::String(session_id) = session_id {
+                        let event = HostEvent::TurnEnded {
+                            session_id,
+                            stop_reason,
+                        };
+                        self.to_host.unbounded_send(event).ok();
+                    }
                 }
                 Output::ToAgent(line) => {
                     if let Some(to_agent) = &self.to_agent {
@@ -342,14 +533,15 @@ impl Connection {
 }
 
 /// Routes the flow until the agent's output ends.
-async fn run(
-    instances: Vec<(Instance, Lines, Lines)>,
-    agent_lines: Lines,
-    mut agent_sink: LineSink,
-    mut client_lines: mpsc::UnboundedReceiver<String>,
-    to_client: mpsc::UnboundedSender<io::Result<String>>,
-    executor: BackgroundExecutor,
-) {
+async fn run(instances: Vec<(Instance, Lines, Lines)>, edges: Edges, executor: BackgroundExecutor) {
+    let Edges {
+        agent_lines,
+        mut agent_sink,
+        mut client_lines,
+        to_client,
+        mut host_responses,
+        to_host,
+    } = edges;
     let mut events = futures::stream::SelectAll::new();
     let mut running = Vec::new();
     for (index, (instance, stdout, agent_port)) in instances.into_iter().enumerate() {
@@ -395,6 +587,7 @@ async fn run(
         instances: running,
         to_client,
         to_agent: Some(to_agent),
+        to_host,
     };
     let mut agent_lines = agent_lines.fuse();
     loop {
@@ -414,6 +607,10 @@ async fn run(
                     connection.to_agent = None;
                     continue;
                 }
+            },
+            line = host_responses.next() => match line {
+                Some(line) => connection.router.from_client(line, now),
+                None => continue,
             },
             event = events.next() => match event {
                 Some(Event::Instance(index, port, Some(line))) => {

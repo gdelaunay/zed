@@ -48,6 +48,8 @@ pub(super) struct StdioProcess {
     // The connection owns when this starts and when it is cancelled.
     pub stderr: BoxFuture<'static, Result<()>>,
     pub debug_log: AcpDebugLog,
+    /// What the ACP extensions ask of Zed, for the connection to serve.
+    pub extension_host: extensions::Host,
 }
 
 pub(super) fn spawn_stdio(
@@ -128,7 +130,7 @@ pub(super) fn spawn_stdio(
 
     // The debug log records what the client sends and receives, on the client side of the extensions.
     let local_root = root_dir.filter(|_| project.read_with(cx, |project, _cx| project.is_local()));
-    let (incoming, outgoing) =
+    let (incoming, outgoing, extension_host) =
         extensions::wrap(incoming, outgoing, local_root, debug_log.clone(), cx);
     let incoming = incoming
         .inspect({
@@ -173,6 +175,7 @@ pub(super) fn spawn_stdio(
         outgoing,
         stderr,
         debug_log,
+        extension_host,
     })
 }
 
