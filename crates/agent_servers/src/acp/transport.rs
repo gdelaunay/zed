@@ -130,8 +130,14 @@ pub(super) fn spawn_stdio(
 
     // The debug log records what the client sends and receives, on the client side of the extensions.
     let local_root = root_dir.filter(|_| project.read_with(cx, |project, _cx| project.is_local()));
-    let (incoming, outgoing, extension_host) =
-        extensions::wrap(incoming, outgoing, local_root, debug_log.clone(), cx);
+    let (incoming, outgoing, extension_host) = extensions::wrap(
+        incoming,
+        outgoing,
+        local_root,
+        project.read_with(cx, |project, _| project.agent_server_store().downgrade()),
+        debug_log.clone(),
+        cx,
+    );
     let incoming = incoming
         .inspect({
             let debug_log = debug_log.clone();

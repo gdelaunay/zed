@@ -156,6 +156,7 @@ pub struct AgentRegistryStore {
     agents: Vec<RegistryAgent>,
     extensions: Vec<RegistryExtension>,
     is_fetching: bool,
+    is_loading_cache: bool,
     fetch_error: Option<SharedString>,
     pending_refresh: Option<Task<()>>,
     last_refresh: Option<Instant>,
@@ -207,6 +208,7 @@ impl AgentRegistryStore {
             agents,
             extensions: Vec::new(),
             is_fetching: false,
+            is_loading_cache: false,
             fetch_error: None,
             pending_refresh: None,
             last_refresh: None,
@@ -235,6 +237,11 @@ impl AgentRegistryStore {
 
     pub fn is_fetching(&self) -> bool {
         self.is_fetching
+    }
+
+    /// Whether the registry is being read from the cache or fetched.
+    pub fn is_loading(&self) -> bool {
+        self.is_fetching || self.is_loading_cache
     }
 
     pub fn fetch_error(&self) -> Option<SharedString> {
@@ -324,6 +331,7 @@ impl AgentRegistryStore {
             agents: Vec::new(),
             extensions: Vec::new(),
             is_fetching: false,
+            is_loading_cache: false,
             fetch_error: None,
             pending_refresh: None,
             last_refresh: None,
@@ -344,30 +352,42 @@ impl AgentRegistryStore {
             return;
         }
 
+        self.is_loading_cache = true;
         cx.spawn(async move |this, cx| -> Result<()> {
-            let cache_path = registry_cache_path();
-            if !fs.is_file(&cache_path).await {
-                return Ok(());
-            }
-
-            let bytes = fs
-                .load_bytes(&cache_path)
-                .await
-                .context("reading cached registry")?;
-            let index: RegistryIndex =
-                serde_json::from_slice(&bytes).context("parsing cached registry")?;
-
             let executor = cx.background_executor().clone();
-            let (agents, extensions) =
-                build_registry(fs, http_client, index, bytes, false, &executor).await?;
+            let loaded = async {
+                let cache_path = registry_cache_path();
+                if !fs.is_file(&cache_path).await {
+                    return Ok(None);
+                }
+
+                let bytes = fs
+                    .load_bytes(&cache_path)
+                    .await
+                    .context("reading cached registry")?;
+                let index: RegistryIndex =
+                    serde_json::from_slice(&bytes).context("parsing cached registry")?;
+
+                build_registry(fs, http_client, index, bytes, false, &executor)
+                    .await
+                    .map(Some)
+            }
+            .await;
+            let (registry, result) = match loaded {
+                Ok(registry) => (registry, Ok(())),
+                Err(error) => (None, Err(error)),
+            };
 
             this.update(cx, |this, cx| {
-                this.agents = agents;
-                this.extensions = extensions;
+                this.is_loading_cache = false;
+                if let Some((agents, extensions)) = registry {
+                    this.agents = agents;
+                    this.extensions = extensions;
+                }
                 cx.notify();
             })?;
 
-            Ok(())
+            result
         })
         .detach_and_log_err(cx);
     }

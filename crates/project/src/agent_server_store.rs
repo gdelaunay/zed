@@ -29,7 +29,9 @@ use url::Url;
 use util::{ResultExt as _, debug_panic};
 
 use crate::ProjectEnvironment;
-use crate::agent_registry_store::{AgentRegistryStore, RegistryAgent, RegistryTargetConfig};
+use crate::agent_registry_store::{
+    AgentRegistryStore, RegistryAgent, RegistryExtension, RegistryTargetConfig,
+};
 
 use crate::worktree_store::WorktreeStore;
 
@@ -303,6 +305,68 @@ impl AgentServerStore {
 
     pub fn agent_source(&self, name: &AgentId) -> Option<ExternalAgentSource> {
         self.external_agents.get(name).map(|entry| entry.source)
+    }
+
+    /// Installs an ACP extension from the registry if needed, like a registry agent, and
+    /// returns the command that starts it.
+    pub fn registry_extension_command(
+        &self,
+        extension: &RegistryExtension,
+        env: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ResolvedAgentServerCommand>> {
+        let AgentServerStoreState::Local {
+            managed_resources,
+            fs,
+            project_environment,
+            http_client,
+            ..
+        } = &self.state
+        else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "ACP extensions only run in local projects"
+            )));
+        };
+        // Kept apart from the agents', which may share an id.
+        let installation_name = format!("extension-{}", extension.id());
+        let mut launcher: Box<dyn ExternalAgentServer> = match &extension.distribution {
+            RegistryAgent::Binary(binary) => {
+                if !binary.supports_current_platform {
+                    return Task::ready(Err(anyhow::anyhow!(
+                        "ACP extension {} has no binary for this platform",
+                        extension.id()
+                    )));
+                }
+                Box::new(LocalRegistryArchiveAgent {
+                    fs: fs.clone(),
+                    http_client: http_client.clone(),
+                    managed_resources: managed_resources.clone(),
+                    registry_id: Arc::from(installation_name.as_str()),
+                    project_environment: project_environment.clone(),
+                    installation_dir: paths::external_agents_dir()
+                        .join("registry")
+                        .join(sanitize_path_component(&installation_name)),
+                    version: binary.metadata.version.clone(),
+                    targets: binary.targets.clone(),
+                    env,
+                    new_version_available_tx: None,
+                    loading_status_tx: None,
+                })
+            }
+            RegistryAgent::Npx(npx) => Box::new(LocalRegistryNpxAgent {
+                fs: fs.clone(),
+                managed_resources: managed_resources.clone(),
+                project_environment: project_environment.clone(),
+                registry_id: Arc::from(installation_name.as_str()),
+                version: npx.metadata.version.clone(),
+                package: npx.package.clone(),
+                args: npx.args.clone(),
+                distribution_env: npx.env.clone(),
+                settings_env: env,
+                new_version_available_tx: None,
+            }),
+        };
+        launcher.get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
     }
 }
 

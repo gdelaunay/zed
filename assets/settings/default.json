@@ -3045,7 +3045,9 @@
   "context_servers": {},
   // Configures agent servers available in the agent panel.
   "agent_servers": {},
-  // ACP extensions applied to every external agent, in order. Each entry:
+  // ACP extensions applied to every external agent, in order. Each entry, from the ACP registry:
+  // { "registry": "extension-id", "level": "read", "env": {}, "enabled": true, "stall_timeout": 30 }
+  // or local:
   // { "manifest": "/path/to/acp-extension.json", "command": "/path/to/extension", "args": [], "env": {}, "enabled": true, "stall_timeout": 30 }
   "acp_extensions": [],
   // URL of the ACP registry, which lists agents and ACP extensions.

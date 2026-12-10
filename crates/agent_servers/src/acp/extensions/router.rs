@@ -10,7 +10,8 @@ use collections::{HashMap, IndexMap};
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// In increasing order of what the extension may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     Read,
     Act,
@@ -18,6 +19,15 @@ pub(crate) enum Level {
 }
 
 impl Level {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "read" => Some(Level::Read),
+            "act" => Some(Level::Act),
+            "intercept" => Some(Level::Intercept),
+            _ => None,
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Level::Read => "read",
