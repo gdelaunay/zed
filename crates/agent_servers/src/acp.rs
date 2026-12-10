@@ -10,7 +10,9 @@ mod v2;
 
 use debug_log::AcpDebugLog;
 pub use debug_log::{AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection};
-pub use extensions::{AcpExtensionHostRequest, set_acp_extension_host};
+pub use extensions::{
+    AcpExtensionHostRequest, AcpExtensionSource, AcpExtensionsSettings, set_acp_extension_host,
+};
 use session_updates::{InboundSessionNotification, InboundSessionUpdate, PendingSessionUpdates};
 pub use terminal_updates::{DecodedTerminalNotification, DecodedTerminalUpdate};
 #[cfg(any(test, feature = "test-support"))]
