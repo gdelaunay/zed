@@ -117,11 +117,31 @@ impl RegistryAgent {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// In increasing order of what the extension may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RegistryExtensionLevel {
     Read,
     Act,
     Intercept,
+}
+
+impl RegistryExtensionLevel {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "read" => Some(Self::Read),
+            "act" => Some(Self::Act),
+            "intercept" => Some(Self::Intercept),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Act => "act",
+            Self::Intercept => "intercept",
+        }
+    }
 }
 
 /// An ACP extension from the registry, distributed like an agent.
@@ -484,17 +504,13 @@ async fn build_registry(
         .into_iter()
         .zip(extension_icon_paths)
         .filter_map(|(extension, icon_path)| {
-            let level = match extension.level.as_str() {
-                "read" => RegistryExtensionLevel::Read,
-                "act" => RegistryExtensionLevel::Act,
-                "intercept" => RegistryExtensionLevel::Intercept,
-                other => {
-                    log::warn!(
-                        "ACP registry extension {} has an unknown level {other}",
-                        extension.entry.id
-                    );
-                    return None;
-                }
+            let Some(level) = RegistryExtensionLevel::parse(&extension.level) else {
+                log::warn!(
+                    "ACP registry extension {} has an unknown level {}",
+                    extension.entry.id,
+                    extension.level
+                );
+                return None;
             };
             let distribution =
                 build_registry_entry(extension.entry, icon_path, current_platform_keys)?;
