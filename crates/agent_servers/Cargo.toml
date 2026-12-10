@@ -12,10 +12,8 @@ test-support = [
     "project/test-support",
     "dep:env_logger",
     "client/test-support",
-    "dep:gpui_tokio",
     "reqwest_client/test-support",
     "dep:indoc",
-    "dep:tempfile",
 ]
 e2e = []
 
@@ -41,7 +39,7 @@ feature_flags.workspace = true
 fs.workspace = true
 futures.workspace = true
 gpui.workspace = true
-gpui_tokio = { workspace = true, optional = true }
+gpui_tokio.workspace = true
 http_client.workspace = true
 indoc = { workspace = true, optional = true }
 language_model.workspace = true
@@ -54,7 +52,7 @@ serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
 task.workspace = true
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 thiserror.workspace = true
 ui.workspace = true
 terminal.workspace = true
@@ -62,6 +60,13 @@ uuid.workspace = true
 util.workspace = true
 watch.workspace = true
 zed_credentials_provider.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+net.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
