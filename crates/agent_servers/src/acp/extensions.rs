@@ -5,14 +5,15 @@
 //! For each connection, every enabled extension gets its own instance. Its client port is its
 //! standard I/O; its agent port is a local endpoint whose path it reads in
 //! `ACP_EXTENSION_AGENT_PORT`. The flow never depends on an extension: one that fails to start,
-//! exits, stalls or falls behind is bypassed.
+//! exits, stalls or falls behind is bypassed, and each thread shows a warning on its next prompt.
 
 mod port;
 mod router;
 
+use super::AcpSession;
 use super::debug_log::{AcpDebugLog, AcpDebugMessageDirection};
 use super::transport::OwnedChild;
-use agent_client_protocol::v1::schema as acp_v1;
+use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use anyhow::{Context as _, Result};
 use collections::HashMap;
 use futures::{
@@ -40,7 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 use task::{Shell, ShellBuilder};
-use util::process::Child;
+use util::{ResultExt as _, process::Child};
 
 /// How long an instance may take to connect to its agent port.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -147,7 +148,13 @@ enum HostEvent {
         session_id: String,
         stop_reason: Option<String>,
     },
+    Bypassed {
+        session_id: String,
+        extensions: Vec<String>,
+    },
 }
+
+type Sessions = Rc<std::cell::RefCell<HashMap<acp_v2::SessionId, AcpSession>>>;
 
 /// The extensions' side of a connection, for Zed itself: what they ask, and where Zed answers.
 pub(super) struct Host {
@@ -163,15 +170,23 @@ impl Host {
         }
     }
 
-    /// Serves the extensions' requests to Zed and reports the turns they start, until the
-    /// connection ends. `track_turn` gets each turn's session and its stop reason, once known.
+    /// Serves the extensions' requests to Zed and warns the sessions' threads about bypassed
+    /// extensions, until the connection ends. `track_turns`: whether the threads track the
+    /// turns extensions start, for agents that do not report their activity.
     pub(super) async fn serve(
         mut self,
         agent_id: AgentId,
         project: WeakEntity<Project>,
-        track_turn: impl Fn(&str, oneshot::Receiver<acp_v1::StopReason>, &mut AsyncApp),
+        sessions: Sessions,
+        track_turns: bool,
         cx: &mut AsyncApp,
     ) {
+        let thread_of = |session_id: &str| {
+            sessions
+                .borrow()
+                .get(&acp_v2::SessionId::new(session_id))
+                .map(|session| session.thread.clone())
+        };
         let mut turns = HashMap::<String, oneshot::Sender<acp_v1::StopReason>>::default();
         while let Some(event) = self.events.next().await {
             match event {
@@ -210,9 +225,35 @@ impl Host {
                     .detach();
                 }
                 HostEvent::TurnStarted { session_id } => {
+                    if !track_turns {
+                        continue;
+                    }
+                    let Some(thread) = thread_of(&session_id) else {
+                        continue;
+                    };
                     let (sender, receiver) = oneshot::channel();
-                    turns.insert(session_id.clone(), sender);
-                    track_turn(&session_id, receiver, cx);
+                    turns.insert(session_id, sender);
+                    thread
+                        .update(cx, |thread, cx| thread.track_external_turn(receiver, cx))
+                        .log_err();
+                }
+                HostEvent::Bypassed {
+                    session_id,
+                    extensions,
+                } => {
+                    let Some(thread) = thread_of(&session_id) else {
+                        continue;
+                    };
+                    let notice = acp_v2::Notice::new(
+                        acp_v2::NoticeSeverity::Warning,
+                        format!("ACP extension not running: {}", extensions.join(", ")),
+                    )
+                    .description(
+                        "It failed or stopped responding. The conversation goes on without it.",
+                    );
+                    thread
+                        .update(cx, |thread, cx| thread.push_notice(notice, cx))
+                        .log_err();
                 }
                 HostEvent::TurnEnded {
                     session_id,
@@ -252,14 +293,19 @@ pub(super) fn wrap(
         return (incoming, outgoing, Host::closed());
     }
     let executor = cx.background_executor().clone();
-    let pending: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            launch(entry, cwd.as_ref(), &debug_log, &executor, cx)
-                .map_err(|error| log::warn!("ACP extension not started: {error:#}"))
-                .ok()
-        })
-        .collect();
+    let mut pending = Vec::new();
+    let mut not_started = Vec::new();
+    for entry in &entries {
+        match launch(entry, cwd.as_ref(), &debug_log, &executor, cx) {
+            Ok(instance) => pending.push(instance),
+            Err(error) => {
+                log::warn!("ACP extension not started: {error:#}");
+                let id = read_manifest(&entry.manifest)
+                    .map_or_else(|_| entry.manifest.display().to_string(), |(id, _)| id);
+                not_started.push(id);
+            }
+        }
+    }
 
     let (client_tx, client_rx) = mpsc::unbounded::<String>();
     let (to_client, from_router) = mpsc::unbounded::<io::Result<String>>();
@@ -273,7 +319,8 @@ pub(super) fn wrap(
         .spawn({
             let executor = executor.clone();
             async move {
-                let instances = connect_all(pending, &executor).await;
+                let (instances, not_connected) = connect_all(pending, &executor).await;
+                not_started.extend(not_connected);
                 let edges = Edges {
                     agent_lines: incoming,
                     agent_sink: outgoing,
@@ -282,7 +329,7 @@ pub(super) fn wrap(
                     host_responses,
                     to_host,
                 };
-                run(instances, edges, executor).await;
+                run(instances, not_started, edges, executor).await;
             }
         })
         .detach();
@@ -406,18 +453,18 @@ struct Instance {
 }
 
 /// Waits for every instance to connect to its agent port, before the first message (§9.2).
-/// Instances that do not connect in time are left out.
+/// Instances that do not connect in time are left out, and their ids returned.
 async fn connect_all(
     pending: Vec<Pending>,
     executor: &BackgroundExecutor,
-) -> Vec<(Instance, Lines, Lines)> {
+) -> (Vec<(Instance, Lines, Lines)>, Vec<String>) {
     let connections = pending.into_iter().map(|pending| async move {
         let connection = pending
             .endpoint
             .accept(CONNECT_TIMEOUT, pending.queued.clone(), executor)
             .await;
         match connection {
-            Ok(connection) => Some((
+            Ok(connection) => Ok((
                 Instance {
                     id: pending.id,
                     level: pending.level,
@@ -431,15 +478,19 @@ async fn connect_all(
             )),
             Err(error) => {
                 log::warn!("ACP extension {} not started: {error:#}", pending.id);
-                None
+                Err(pending.id)
             }
         }
     });
-    futures::future::join_all(connections)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    let mut instances = Vec::new();
+    let mut not_connected = Vec::new();
+    for connection in futures::future::join_all(connections).await {
+        match connection {
+            Ok(instance) => instances.push(instance),
+            Err(id) => not_connected.push(id),
+        }
+    }
+    (instances, not_connected)
 }
 
 enum Event {
@@ -499,6 +550,18 @@ impl Connection {
                         self.to_host.unbounded_send(event).ok();
                     }
                 }
+                Output::Bypassed {
+                    session_id,
+                    extensions,
+                } => {
+                    if let Value::String(session_id) = session_id {
+                        let event = HostEvent::Bypassed {
+                            session_id,
+                            extensions,
+                        };
+                        self.to_host.unbounded_send(event).ok();
+                    }
+                }
                 Output::ToAgent(line) => {
                     if let Some(to_agent) = &self.to_agent {
                         to_agent.unbounded_send(line).ok();
@@ -533,7 +596,12 @@ impl Connection {
 }
 
 /// Routes the flow until the agent's output ends.
-async fn run(instances: Vec<(Instance, Lines, Lines)>, edges: Edges, executor: BackgroundExecutor) {
+async fn run(
+    instances: Vec<(Instance, Lines, Lines)>,
+    not_started: Vec<String>,
+    edges: Edges,
+    executor: BackgroundExecutor,
+) {
     let Edges {
         agent_lines,
         mut agent_sink,
@@ -589,6 +657,9 @@ async fn run(instances: Vec<(Instance, Lines, Lines)>, edges: Edges, executor: B
         to_agent: Some(to_agent),
         to_host,
     };
+    for id in not_started {
+        connection.router.not_started(id);
+    }
     let mut agent_lines = agent_lines.fuse();
     loop {
         let now = Instant::now();

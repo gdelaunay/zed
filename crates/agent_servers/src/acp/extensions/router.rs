@@ -55,6 +55,11 @@ pub(crate) enum Output {
         session_id: Value,
         stop_reason: Option<String>,
     },
+    /// The user prompts in a session not yet told about these bypassed extensions.
+    Bypassed {
+        session_id: Value,
+        extensions: Vec<String>,
+    },
 }
 
 /// Requests toward the client that the client puts to the user, the same in ACP v1 and v2: the
@@ -243,6 +248,10 @@ pub(crate) struct Router {
     initialize_id: Option<String>,
     /// Negotiated protocol version, once `initialize` is answered.
     version: Option<u64>,
+    /// Extensions bypassed so far, in order, including those that never started.
+    bypassed: Vec<String>,
+    /// How many of them each session was told about, by session id.
+    told: HashMap<String, usize>,
 }
 
 impl Router {
@@ -272,7 +281,14 @@ impl Router {
             sequence: 0,
             initialize_id: None,
             version: None,
+            bypassed: Vec::new(),
+            told: HashMap::default(),
         }
+    }
+
+    /// An extension that never started, which the user is told about like a bypassed one.
+    pub(crate) fn not_started(&mut self, id: String) {
+        self.bypassed.push(id);
     }
 
     /// A line from the client edge, toward the agent.
@@ -280,6 +296,11 @@ impl Router {
         let mut out = Vec::new();
         let message = Message::parse(line);
         match message.kind() {
+            Kind::Request if message.method() == Some("session/prompt") => {
+                if let Some(session_id) = message.param("sessionId") {
+                    self.tell_bypassed(session_id.clone(), &mut out);
+                }
+            }
             Kind::Request if message.method() == Some("initialize") => {
                 self.initialize_id = Some(message.key());
                 let message = advertise_host_methods(message);
@@ -359,6 +380,8 @@ impl Router {
         instance.alive = false;
         instance.waiting_since = None;
         let id = instance.id.clone();
+        self.bypassed.push(id.clone());
+        let instance = &mut self.instances[index];
         if instance.level == Level::Intercept {
             let toward_agent = std::mem::take(instance.held(Port::Client));
             let toward_client = std::mem::take(instance.held(Port::Agent));
@@ -404,6 +427,17 @@ impl Router {
 
     pub(crate) fn is_alive(&self, index: usize) -> bool {
         self.instances[index].alive
+    }
+
+    fn tell_bypassed(&mut self, session_id: Value, out: &mut Vec<Output>) {
+        let told = self.told.entry(key(&session_id)).or_default();
+        if *told < self.bypassed.len() {
+            out.push(Output::Bypassed {
+                session_id,
+                extensions: self.bypassed[*told..].to_vec(),
+            });
+            *told = self.bypassed.len();
+        }
     }
 
     /// Position of an intercepting instance in the chain.
@@ -1397,6 +1431,48 @@ mod tests {
                 Output::ToAgent(session_cancel)
             ],
             "the act extension sees it as the interceptor's"
+        );
+    }
+
+    #[test]
+    fn each_session_is_told_once_about_bypassed_extensions() {
+        let mut router = router(&[Level::Read, Level::Read]);
+        router.not_started("missing".into());
+        let now = Instant::now();
+        let prompt = |id: u64, session: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/prompt",
+                "params": { "sessionId": session, "prompt": [] },
+            })
+            .to_string()
+        };
+        let told = |outputs: Vec<Output>| {
+            outputs.into_iter().find_map(|output| match output {
+                Output::Bypassed {
+                    session_id,
+                    extensions,
+                } => Some((session_id, extensions)),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            told(router.from_client(prompt(1, "s"), now)),
+            Some((json!("s"), vec!["missing".to_string()]))
+        );
+        assert_eq!(told(router.from_client(prompt(2, "s"), now)), None);
+        router.fail(1, now);
+        assert_eq!(
+            told(router.from_client(prompt(3, "s"), now)),
+            Some((json!("s"), vec!["extension1".to_string()]))
+        );
+        assert_eq!(
+            told(router.from_client(prompt(4, "other"), now)),
+            Some((
+                json!("other"),
+                vec!["missing".to_string(), "extension1".to_string()]
+            ))
         );
     }
 }

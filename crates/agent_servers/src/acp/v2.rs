@@ -245,17 +245,6 @@ impl AcpV2Connection {
             debug_log,
             extension_host,
         } = transport::spawn_stdio(&project, command, cx)?;
-        // v2 agents report their activity, including the turns extensions start.
-        cx.spawn({
-            let agent_id = agent_id.clone();
-            let project = project.downgrade();
-            async move |cx| {
-                extension_host
-                    .serve(agent_id, project, |_, _, _| {}, cx)
-                    .await;
-            }
-        })
-        .detach();
         let mut child = transport::OwnedChild(child);
         let status = child.exit_status(installation_lease);
         let stderr_task = cx
@@ -309,6 +298,18 @@ impl AcpV2Connection {
         drop(startup_runtime);
         let (connection, status, drained) =
             result.map_err(|error| super::initialization_error(error, &debug_log))?;
+        // v2 agents report their activity, including the turns extensions start.
+        cx.spawn({
+            let agent_id = connection.id.clone();
+            let project = project.downgrade();
+            let sessions = connection.sessions.clone();
+            async move |cx| {
+                extension_host
+                    .serve(agent_id, project, sessions, false, cx)
+                    .await;
+            }
+        })
+        .detach();
         let mut runtime = connection.runtime.borrow_mut();
         let owned = runtime
             .as_mut()
