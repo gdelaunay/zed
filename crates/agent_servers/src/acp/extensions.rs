@@ -77,13 +77,39 @@ pub enum AcpExtensionSource {
 
 impl AcpExtensionSettings {
     /// What names the extension before it runs.
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match &self.source {
             AcpExtensionSource::Registry { id, .. } => id.clone(),
             AcpExtensionSource::Local { manifest, .. } => read_manifest(manifest)
                 .map_or_else(|_| manifest.display().to_string(), |(id, _)| id),
         }
     }
+
+    /// Whether the extension intercepts, as its registry entry or its manifest declares.
+    fn intercepts(&self, cx: &App) -> bool {
+        match &self.source {
+            AcpExtensionSource::Registry { id, .. } => AgentRegistryStore::try_global(cx)
+                .is_some_and(|store| {
+                    store.read(cx).extensions().iter().any(|extension| {
+                        extension.id().as_ref() == id
+                            && extension.level == RegistryExtensionLevel::Intercept
+                    })
+                }),
+            AcpExtensionSource::Local { manifest, .. } => {
+                read_manifest(manifest).is_ok_and(|(_, level)| level == Level::Intercept)
+            }
+        }
+    }
+}
+
+/// The enabled intercepting extensions, in the order they are chained, client side first.
+pub fn intercepting_acp_extensions(cx: &App) -> Vec<AcpExtensionSettings> {
+    AcpExtensionsSettings::get_global(cx)
+        .0
+        .iter()
+        .filter(|entry| entry.enabled && entry.intercepts(cx))
+        .cloned()
+        .collect()
 }
 
 impl Settings for AcpExtensionsSettings {

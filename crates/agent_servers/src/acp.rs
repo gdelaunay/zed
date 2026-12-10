@@ -11,7 +11,8 @@ mod v2;
 use debug_log::AcpDebugLog;
 pub use debug_log::{AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection};
 pub use extensions::{
-    AcpExtensionHostRequest, AcpExtensionSource, AcpExtensionsSettings, set_acp_extension_host,
+    AcpExtensionHostRequest, AcpExtensionSettings, AcpExtensionSource, AcpExtensionsSettings,
+    intercepting_acp_extensions, set_acp_extension_host,
 };
 use session_updates::{InboundSessionNotification, InboundSessionUpdate, PendingSessionUpdates};
 pub use terminal_updates::{DecodedTerminalNotification, DecodedTerminalUpdate};

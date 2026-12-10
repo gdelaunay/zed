@@ -1,14 +1,16 @@
 use std::ops::Range;
 
-use agent_servers::{AcpExtensionSource, AcpExtensionsSettings};
+use agent_servers::{
+    AcpExtensionSettings, AcpExtensionSource, AcpExtensionsSettings, intercepting_acp_extensions,
+};
 use client::zed_urls;
 use collections::HashMap;
 use editor::{Editor, EditorElement, EditorStyle};
 use fs::Fs;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, Focusable, KeyContext, ParentElement,
-    PromptLevel, Render, RenderOnce, SharedString, Styled, TextStyle, UniformListScrollHandle,
-    WeakEntity, Window, point, uniform_list,
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyContext, ParentElement, PromptLevel, Render, RenderOnce, SharedString, Styled, Subscription,
+    TextStyle, UniformListScrollHandle, WeakEntity, Window, point, uniform_list,
 };
 use project::agent_server_store::{
     AgentServerStore, AllAgentServersSettings, CustomAgentServerSettings,
@@ -17,11 +19,13 @@ use project::{AgentRegistryStore, RegistryAgent, RegistryExtension, RegistryExte
 use settings::{AcpExtensionSettingsContent, Settings, SettingsStore, update_settings_file};
 use theme_settings::ThemeSettings;
 use ui::{
-    ButtonStyle, Chip, ScrollableHandle, Switch, ToggleButtonGroup, ToggleButtonGroupSize,
-    ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
+    ButtonStyle, Chip, ListItem, ListItemSpacing, Modal, ModalHeader, ScrollableHandle, Section,
+    Switch, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
+    Tooltip, WithScrollbar, prelude::*,
 };
+use util::ResultExt as _;
 use workspace::{
-    Workspace,
+    ModalView, Workspace,
     item::{Item, ItemEvent},
 };
 
@@ -108,6 +112,9 @@ impl RenderOnce for AgentRegistryCard {
 pub struct AgentRegistryPage {
     registry_store: Entity<AgentRegistryStore>,
     agent_server_store: WeakEntity<AgentServerStore>,
+    workspace: WeakEntity<Workspace>,
+    /// Enabled intercepting extensions: their order matters from two on.
+    intercepting_count: usize,
     list: UniformListScrollHandle,
     registry_agents: Vec<RegistryAgent>,
     registry_extensions: Vec<RegistryExtension>,
@@ -134,6 +141,7 @@ impl AgentRegistryPage {
             .read(cx)
             .agent_server_store()
             .downgrade();
+        let workspace_handle = workspace.weak_handle();
         cx.new(|cx| {
             let registry_store = AgentRegistryStore::global(cx);
             let query_editor = cx.new(|cx| {
@@ -154,6 +162,8 @@ impl AgentRegistryPage {
             let mut this = Self {
                 registry_store,
                 agent_server_store,
+                workspace: workspace_handle,
+                intercepting_count: 0,
                 list: UniformListScrollHandle::new(),
                 registry_agents: Vec::new(),
                 registry_extensions: Vec::new(),
@@ -201,6 +211,7 @@ impl AgentRegistryPage {
             self.installed_statuses.insert(id.clone(), status);
         }
 
+        self.intercepting_count = intercepting_acp_extensions(cx).len();
         self.installed_extensions = AcpExtensionsSettings::get_global(cx)
             .0
             .iter()
@@ -764,6 +775,14 @@ impl AgentRegistryPage {
         }
     }
 
+    fn open_extension_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, ExtensionOrderModal::new);
+            })
+            .log_err();
+    }
+
     fn select_kind(&mut self, kind: RegistryKind, cx: &mut Context<Self>) {
         self.kind = kind;
         self.filter_registry_agents(cx);
@@ -957,17 +976,39 @@ impl Render for AgentRegistryPage {
                             .justify_between()
                             .child(Headline::new("ACP Registry").size(HeadlineSize::Large))
                             .child(
-                                Button::new("learn-more", "Learn More")
-                                    .style(ButtonStyle::Outlined)
-                                    .size(ButtonSize::Medium)
-                                    .end_icon(
-                                        Icon::new(IconName::ArrowUpRight)
-                                            .size(IconSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        cx.open_url(&zed_urls::acp_registry_blog(cx))
-                                    }),
+                                h_flex()
+                                    .gap_2()
+                                    .when(self.intercepting_count >= 2, |this| {
+                                        this.child(
+                                            Button::new("extension-order", "Extension Order")
+                                                .style(ButtonStyle::Outlined)
+                                                .size(ButtonSize::Medium)
+                                                .start_icon(
+                                                    Icon::new(IconName::ListTree)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Muted),
+                                                )
+                                                .tooltip(Tooltip::text(
+                                                    "Order in which intercepting extensions see the messages",
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_extension_order(window, cx)
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("learn-more", "Learn More")
+                                            .style(ButtonStyle::Outlined)
+                                            .size(ButtonSize::Medium)
+                                            .end_icon(
+                                                Icon::new(IconName::ArrowUpRight)
+                                                    .size(IconSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                cx.open_url(&zed_urls::acp_registry_blog(cx))
+                                            }),
+                                    ),
                             ),
                     )
                     .child(
@@ -1067,6 +1108,149 @@ impl Render for AgentRegistryPage {
                     .into_any_element()
                 }
             }))
+    }
+}
+
+/// Orders the enabled intercepting extensions, by reordering them in the settings.
+struct ExtensionOrderModal {
+    focus_handle: FocusHandle,
+    extensions: Vec<AcpExtensionSettings>,
+    _settings_subscription: Subscription,
+}
+
+impl ExtensionOrderModal {
+    fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            extensions: intercepting_acp_extensions(cx),
+            _settings_subscription: cx.observe_global::<SettingsStore>(|this, cx| {
+                this.extensions = intercepting_acp_extensions(cx);
+                cx.notify();
+            }),
+        }
+    }
+
+    /// Swaps an extension with its neighbour in the chain.
+    fn swap(&mut self, index: usize, neighbour: usize, cx: &mut Context<Self>) {
+        let (Some(first), Some(second)) = (
+            self.extensions.get(index).map(|entry| entry.source.clone()),
+            self.extensions
+                .get(neighbour)
+                .map(|entry| entry.source.clone()),
+        ) else {
+            return;
+        };
+        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+            let Some(extensions) = settings.acp_extensions.as_mut() else {
+                return;
+            };
+            let first = extensions
+                .iter()
+                .position(|entry| is_entry_of(entry, &first));
+            let second = extensions
+                .iter()
+                .position(|entry| is_entry_of(entry, &second));
+            if let (Some(first), Some(second)) = (first, second) {
+                extensions.swap(first, second);
+            }
+        });
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+}
+
+fn is_entry_of(entry: &AcpExtensionSettingsContent, source: &AcpExtensionSource) -> bool {
+    match source {
+        AcpExtensionSource::Registry { id, .. } => entry.registry.as_deref() == Some(id.as_str()),
+        AcpExtensionSource::Local { manifest, .. } => {
+            entry.registry.is_none() && entry.manifest.as_ref() == Some(manifest)
+        }
+    }
+}
+
+impl EventEmitter<DismissEvent> for ExtensionOrderModal {}
+
+impl Focusable for ExtensionOrderModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ModalView for ExtensionOrderModal {}
+
+impl Render for ExtensionOrderModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let last = self.extensions.len().saturating_sub(1);
+        let rows = self
+            .extensions
+            .iter()
+            .enumerate()
+            .map(|(index, extension)| {
+                ListItem::new(("extension-order", index))
+                    .rounded()
+                    .spacing(ListItemSpacing::Sparse)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Label::new(format!("{}.", index + 1))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(Label::new(extension.label())),
+                    )
+                    .end_slot(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                IconButton::new(("extension-order-up", index), IconName::ArrowUp)
+                                    .icon_size(IconSize::Small)
+                                    .disabled(index == 0)
+                                    .tooltip(Tooltip::text("Closer to Zed"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.swap(index, index.saturating_sub(1), cx)
+                                    })),
+                            )
+                            .child(
+                                IconButton::new(
+                                    ("extension-order-down", index),
+                                    IconName::ArrowDown,
+                                )
+                                .icon_size(IconSize::Small)
+                                .disabled(index == last)
+                                .tooltip(Tooltip::text("Closer to the agent"))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.swap(index, index + 1, cx),
+                                )),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        v_flex()
+            .id("extension-order-modal")
+            .key_context("ExtensionOrderModal")
+            .w(rems(30.))
+            .elevation_3(cx)
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::cancel))
+            .child(
+                Modal::new("extension-order", None)
+                    .header(
+                        ModalHeader::new()
+                            .headline("Extension Order")
+                            .description(
+                                "Intercepting extensions see each message in this order: the \
+                                 first is closest to Zed, the last closest to the agent. \
+                                 Connections started from now on use it.",
+                            )
+                            .show_dismiss_button(true),
+                    )
+                    .section(Section::new().child(v_flex().pb_1().children(rows))),
+            )
     }
 }
 
