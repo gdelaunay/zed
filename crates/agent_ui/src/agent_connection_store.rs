@@ -1,7 +1,7 @@
 use std::rc::{Rc, Weak};
 
 use acp_thread::{AgentConnection, LoadError};
-use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
+use agent_servers::{AcpConnection, AcpDebugMessage, AcpExtensionsSettings, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
 use collections::HashMap;
@@ -9,6 +9,7 @@ use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
 use project::{AgentServerStore, AgentServersUpdated, Project};
+use settings::{Settings as _, SettingsStore};
 use watch::Receiver;
 
 use crate::Agent;
@@ -55,6 +56,8 @@ impl AgentConnectionEntry {
 
 pub enum AgentConnectionEntryEvent {
     NewVersionAvailable(SharedString),
+    /// The ACP extensions changed: the connection runs the previous ones.
+    AcpExtensionsChanged,
     LoadingStatusChanged(Option<SharedString>),
 }
 
@@ -89,6 +92,8 @@ pub struct AgentConnectionStore {
     entries: HashMap<Agent, Entity<AgentConnectionEntry>>,
     owned_connections: Vec<Weak<dyn AgentConnection>>,
     shutdown: Option<watch::Sender<()>>,
+    /// The ACP extensions new connections run.
+    acp_extensions: AcpExtensionsSettings,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -103,12 +108,15 @@ impl AgentConnectionStore {
             this.shutdown_connections();
             async {}
         });
+        let acp_extensions_subscription =
+            cx.observe_global::<SettingsStore>(Self::handle_acp_extensions_changed);
         Self {
             project,
             entries: HashMap::default(),
             owned_connections: Vec::new(),
             shutdown: Some(shutdown),
-            _subscriptions: vec![subscription, quit],
+            acp_extensions: AcpExtensionsSettings::get_global(cx).clone(),
+            _subscriptions: vec![subscription, quit, acp_extensions_subscription],
         }
     }
 
@@ -318,6 +326,28 @@ impl AgentConnectionStore {
         self.entries.retain(|key, _| match key {
             Agent::NativeAgent => true,
             Agent::Custom { id } => store.external_agents.contains_key(id),
+            #[cfg(any(test, feature = "test-support"))]
+            Agent::Stub => true,
+        });
+        cx.notify();
+    }
+
+    /// External agents' connections run the ACP extensions they started with: they are dropped
+    /// from the cache, so that their threads reconnect when the user asks.
+    fn handle_acp_extensions_changed(&mut self, cx: &mut Context<Self>) {
+        let acp_extensions = AcpExtensionsSettings::get_global(cx);
+        if *acp_extensions == self.acp_extensions {
+            return;
+        }
+        self.acp_extensions = acp_extensions.clone();
+        self.entries.retain(|key, entry| match key {
+            Agent::Custom { .. } => {
+                entry.update(cx, |_, cx| {
+                    cx.emit(AgentConnectionEntryEvent::AcpExtensionsChanged)
+                });
+                false
+            }
+            Agent::NativeAgent => true,
             #[cfg(any(test, feature = "test-support"))]
             Agent::Stub => true,
         });

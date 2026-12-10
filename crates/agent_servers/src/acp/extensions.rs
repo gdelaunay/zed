@@ -53,10 +53,10 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Data waiting to be written to an instance beyond which it counts as stalled.
 const MAX_QUEUED_BYTES: usize = 16 << 20;
 
-#[derive(Clone, Debug, Default, RegisterSetting)]
+#[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
 pub struct AcpExtensionsSettings(pub Vec<AcpExtensionSettings>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AcpExtensionSettings {
     pub source: AcpExtensionSource,
     pub env: HashMap<String, String>,
@@ -64,7 +64,7 @@ pub struct AcpExtensionSettings {
     pub stall_timeout: Duration,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AcpExtensionSource {
     /// Installed from the ACP registry, with the level the user consented to.
     Registry { id: String, level: Option<String> },
