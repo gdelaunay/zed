@@ -673,35 +673,31 @@ pub fn init(
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
-        workspace.register_action(
-            move |workspace: &mut Workspace,
-                  _: &zed_actions::AcpRegistry,
-                  window: &mut Window,
-                  cx: &mut Context<Workspace>| {
-                let existing = workspace
-                    .active_pane()
-                    .read(cx)
-                    .items()
-                    .find_map(|item| item.downcast::<AgentRegistryPage>());
-
-                if let Some(existing) = existing {
-                    existing.update(cx, |_, cx| {
-                        project::AgentRegistryStore::global(cx)
-                            .update(cx, |store, cx| store.refresh(cx));
-                    });
-                    workspace.activate_item(&existing, true, true, window, cx);
-                } else {
-                    let registry_page = AgentRegistryPage::new(workspace, window, cx);
-                    workspace.add_item_to_active_pane(
-                        Box::new(registry_page),
-                        None,
-                        true,
-                        window,
-                        cx,
-                    );
-                }
-            },
-        );
+        workspace
+            .register_action(
+                |workspace: &mut Workspace,
+                 _: &zed_actions::AcpRegistry,
+                 window: &mut Window,
+                 cx: &mut Context<Workspace>| {
+                    open_acp_registry(workspace, false, window, cx);
+                },
+            )
+            .register_action(
+                |workspace: &mut Workspace,
+                 _: &zed_actions::AcpExtensions,
+                 window: &mut Window,
+                 cx: &mut Context<Workspace>| {
+                    open_acp_registry(workspace, true, window, cx);
+                },
+            )
+            .register_action(
+                |workspace: &mut Workspace,
+                 _: &zed_actions::AcpExtensionOrder,
+                 window: &mut Window,
+                 cx: &mut Context<Workspace>| {
+                    agent_registry_ui::open_extension_order(workspace, window, cx);
+                },
+            );
     })
     .detach();
     cx.observe_new(ManageProfilesModal::register).detach();
@@ -793,6 +789,42 @@ fn rerun_rules_to_skills_migration(
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+}
+
+/// Opens the ACP registry page, or refreshes and focuses the one already open.
+fn open_acp_registry(
+    workspace: &mut Workspace,
+    show_extensions: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let existing = workspace
+        .active_pane()
+        .read(cx)
+        .items()
+        .find_map(|item| item.downcast::<AgentRegistryPage>());
+
+    let registry_page = match existing {
+        Some(existing) => {
+            project::AgentRegistryStore::global(cx).update(cx, |store, cx| store.refresh(cx));
+            workspace.activate_item(&existing, true, true, window, cx);
+            existing
+        }
+        None => {
+            let registry_page = AgentRegistryPage::new(workspace, window, cx);
+            workspace.add_item_to_active_pane(
+                Box::new(registry_page.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            registry_page
+        }
+    };
+    if show_extensions {
+        registry_page.update(cx, |page, cx| page.show_extensions(cx));
+    }
 }
 
 fn show_rules_to_skills_migration_toast(

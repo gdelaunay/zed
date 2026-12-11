@@ -13,7 +13,8 @@ use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     pages::{
-        open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
+        open_audio_test_window, render_acp_extensions_page, render_edit_prediction_setup_page,
+        render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
         render_skills_setup_page, render_tool_permissions_setup_page,
     },
@@ -9102,7 +9103,7 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 8] {
+    fn general_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -9256,6 +9257,25 @@ fn ai_page(cx: &App) -> SettingsPage {
                 in_json: false,
                 files: USER,
                 render: render_external_agents_page,
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "ACP Extensions".into(),
+                r#type: Default::default(),
+                json_path: Some("acp_extensions"),
+                description: Some(
+                    "View, add, and remove extensions applied to every external agent.".into(),
+                ),
+                search_aliases: &[
+                    "acp",
+                    "acp extension",
+                    "agent client protocol",
+                    "extension",
+                    "intercept",
+                    "proxy",
+                ],
+                in_json: false,
+                files: USER,
+                render: render_acp_extensions_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "MCP Servers".into(),

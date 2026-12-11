@@ -640,7 +640,7 @@ impl AgentRegistryPage {
                     .id(SharedString::from(format!("extension-level-{}", extension.id())))
                     .tooltip({
                         let level = extension.level;
-                        move |_, cx| Tooltip::simple(level_description(level), cx)
+                        move |_, cx| Tooltip::simple(level.description(), cx)
                     })
                     .child(Chip::new(extension.level.name()))
                     .into_any_element(),
@@ -788,9 +788,13 @@ impl AgentRegistryPage {
     fn open_extension_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.toggle_modal(window, cx, ExtensionOrderModal::new);
+                open_extension_order(workspace, window, cx);
             })
             .log_err();
+    }
+
+    pub fn show_extensions(&mut self, cx: &mut Context<Self>) {
+        self.select_kind(RegistryKind::Extensions, cx);
     }
 
     fn select_kind(&mut self, kind: RegistryKind, cx: &mut Context<Self>) {
@@ -833,23 +837,6 @@ fn remove_extension_button(button_id: SharedString, id: String, cx: &App) -> But
         })
 }
 
-/// What a level lets an extension do.
-fn level_description(level: RegistryExtensionLevel) -> &'static str {
-    match level {
-        RegistryExtensionLevel::Read => {
-            "Sees every message between Zed and the agent, including your prompts, the \
-             agent's answers and the files it reads."
-        }
-        RegistryExtensionLevel::Act => {
-            "Sees every message between Zed and the agent, and can send its own: prompt \
-             the agent and answer its permission requests on your behalf."
-        }
-        RegistryExtensionLevel::Intercept => {
-            "Sees every message between Zed and the agent, and can change or block any of \
-             them before they arrive."
-        }
-    }
-}
 
 /// A registry entry: an agent, or an extension with its level as `badge`.
 fn render_card(
@@ -1122,6 +1109,14 @@ impl Render for AgentRegistryPage {
 }
 
 /// Orders the enabled intercepting extensions, by reordering them in the settings.
+pub fn open_extension_order(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    workspace.toggle_modal(window, cx, ExtensionOrderModal::new);
+}
+
 struct ExtensionOrderModal {
     focus_handle: FocusHandle,
     extensions: Vec<AcpExtensionSettings>,

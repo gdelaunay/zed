@@ -1062,6 +1062,8 @@ pub struct SettingsWindow {
     /// show a focus ring when the page auto-focuses it on open (which happens via
     /// mouse, where `focus_visible` styling would otherwise be suppressed).
     pub(crate) external_agent_add_focus_handle: FocusHandle,
+    /// Whether the ACP extensions page shows the intercepting extensions to reorder them.
+    pub(crate) ordering_acp_extensions: bool,
     skill_creator_page: Option<(Entity<pages::SkillCreatorPage>, Subscription)>,
 }
 
@@ -2091,6 +2093,7 @@ impl SettingsWindow {
             mcp_add_server_focus_handle: cx.focus_handle(),
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
+            ordering_acp_extensions: false,
             skill_creator_page: None,
         };
 
@@ -3882,6 +3885,7 @@ impl SettingsWindow {
                 && current_sub_page.link.title.as_ref() == "LLM Providers";
             let is_external_agents_page = current_sub_page.link.json_path == Some("agent_servers");
             let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers");
+            let is_acp_extensions_page = current_sub_page.link.json_path == Some("acp_extensions");
 
             page_header = h_flex()
                 .w_full()
@@ -3942,6 +3946,9 @@ impl SettingsWindow {
                         })
                         .when(is_mcp_servers_page, |this| {
                             this.child(pages::render_add_server_popover(self, window, cx))
+                        })
+                        .when(is_acp_extensions_page, |this| {
+                            this.child(pages::render_acp_extensions_actions(self, cx))
                         }),
                 )
                 .into_any_element();
@@ -5521,6 +5528,7 @@ pub mod test {
                 mcp_add_server_focus_handle: cx.focus_handle(),
                 custom_agent_form: None,
                 external_agent_add_focus_handle: cx.focus_handle(),
+                ordering_acp_extensions: false,
                 skill_creator_page: None,
             }
         }
@@ -5661,6 +5669,7 @@ pub mod test {
             mcp_add_server_focus_handle: cx.focus_handle(),
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
+            ordering_acp_extensions: false,
             skill_creator_page: None,
         };
 

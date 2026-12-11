@@ -142,6 +142,24 @@ impl RegistryExtensionLevel {
             Self::Intercept => "intercept",
         }
     }
+
+    /// What the level lets an extension do, for the user.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Read => {
+                "Sees every message between Zed and the agent, including your prompts, the \
+                 agent's answers and the files it reads."
+            }
+            Self::Act => {
+                "Sees every message between Zed and the agent, and can send its own: prompt \
+                 the agent and answer its permission requests on your behalf."
+            }
+            Self::Intercept => {
+                "Sees every message between Zed and the agent, and can change or block any of \
+                 them before they arrive."
+            }
+        }
+    }
 }
 
 /// An ACP extension from the registry, distributed like an agent.
