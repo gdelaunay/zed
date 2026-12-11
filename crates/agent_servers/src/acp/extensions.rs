@@ -1,5 +1,5 @@
-//! ACP extensions: programs placed in front of every external agent, which observe (`read`) or
-//! intercept (`intercept`) its ACP flow, using ACP only. Declared in the `acp_extensions` user setting; listing an extension
+//! ACP extensions: programs placed in front of every external agent, which observe (`read`), act
+//! on (`act`) or intercept (`intercept`) its ACP flow, using ACP only. Declared in the `acp_extensions` user setting; listing an extension
 //! there is the user's consent to its declared level.
 //!
 //! For each connection, every enabled extension gets its own instance. Its client port is its
@@ -13,12 +13,14 @@ mod router;
 use super::AcpSession;
 use super::debug_log::{AcpDebugLog, AcpDebugMessageDirection};
 use super::transport::OwnedChild;
-use agent_client_protocol::v2::schema as acp_v2;
+use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use anyhow::{Context as _, Result};
 use collections::HashMap;
 use futures::{
-    AsyncBufReadExt as _, AsyncWriteExt as _, Sink, SinkExt as _, StreamExt as _, channel::mpsc,
-    io::BufReader, stream::BoxStream,
+    AsyncBufReadExt as _, AsyncWriteExt as _, Sink, SinkExt as _, StreamExt as _,
+    channel::{mpsc, oneshot},
+    io::BufReader,
+    stream::BoxStream,
 };
 use gpui::{AsyncApp, BackgroundExecutor, Task};
 use router::{Level, Output, Port, Router};
@@ -100,7 +102,7 @@ fn read_manifest(path: &Path) -> Result<(String, Level)> {
     let level = match manifest.level.as_str() {
         "read" => Level::Read,
         "intercept" => Level::Intercept,
-        "act" => anyhow::bail!("{}: level act is not supported yet", manifest.id),
+        "act" => Level::Act,
         other => anyhow::bail!("{}: unknown level {other}", manifest.id),
     };
     Ok((manifest.id, level))
@@ -109,17 +111,26 @@ fn read_manifest(path: &Path) -> Result<(String, Level)> {
 pub(super) type Lines = BoxStream<'static, io::Result<String>>;
 pub(super) type LineSink = Pin<Box<dyn Sink<String, Error = io::Error> + Send>>;
 
-/// Bypassed extensions a session was not yet told about, reported on its next prompt.
-pub(super) struct Bypassed {
-    session_id: String,
-    extensions: Vec<String>,
+/// What the extensions do that a session's thread shows.
+pub(super) enum ThreadEvent {
+    /// Bypassed extensions the session was not yet told about, reported on its next prompt.
+    Bypassed {
+        session_id: String,
+        extensions: Vec<String>,
+    },
+    /// An `act` extension prompted the agent.
+    TurnStarted { session_id: String },
+    TurnEnded {
+        session_id: String,
+        stop_reason: Option<String>,
+    },
 }
 
 /// The client's side of a connection, after the extensions.
 pub(super) struct Wrapped {
     pub incoming: Lines,
     pub outgoing: LineSink,
-    pub bypassed: mpsc::UnboundedReceiver<Bypassed>,
+    pub thread_events: mpsc::UnboundedReceiver<ThreadEvent>,
 }
 
 /// Puts the enabled extensions between the client and the agent's line streams. The streams
@@ -131,7 +142,7 @@ pub(super) fn wrap(
     debug_log: AcpDebugLog,
     cx: &AsyncApp,
 ) -> Wrapped {
-    let (bypassed_tx, bypassed) = mpsc::unbounded();
+    let (thread_events_tx, thread_events) = mpsc::unbounded();
     let (entries, runtime): (Vec<_>, _) = cx.update(|cx| {
         let entries = AcpExtensionsSettings::get_global(cx)
             .0
@@ -145,7 +156,7 @@ pub(super) fn wrap(
         return Wrapped {
             incoming,
             outgoing,
-            bypassed,
+            thread_events,
         };
     }
     let executor = cx.background_executor().clone();
@@ -174,7 +185,7 @@ pub(super) fn wrap(
                     agent_sink: outgoing,
                     client_lines: client_rx,
                     to_client,
-                    bypassed: bypassed_tx,
+                    thread_events: thread_events_tx,
                 };
                 run(instances, not_started, edges, executor).await;
             }
@@ -184,7 +195,7 @@ pub(super) fn wrap(
     Wrapped {
         incoming: from_router.boxed(),
         outgoing: Box::pin(outgoing),
-        bypassed,
+        thread_events,
     }
 }
 
@@ -194,29 +205,66 @@ fn name(entry: &AcpExtensionSettings) -> String {
         .map_or_else(|_| entry.manifest.display().to_string(), |(id, _)| id)
 }
 
-/// Shows a warning in a session's thread when extensions are bypassed, until the connection ends.
-pub(super) fn warn_threads(
-    mut bypassed: mpsc::UnboundedReceiver<Bypassed>,
+/// Shows the extensions' events in the sessions' threads, until the connection ends.
+/// `track_turns`: whether threads track the turns `act` extensions start themselves, for agents
+/// that do not report their activity (ACP v1).
+pub(super) fn update_threads(
+    mut events: mpsc::UnboundedReceiver<ThreadEvent>,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+    track_turns: bool,
     cx: &AsyncApp,
 ) -> Task<()> {
     cx.spawn(async move |cx| {
-        while let Some(event) = bypassed.next().await {
-            let thread = sessions
+        let mut turns = HashMap::<String, oneshot::Sender<acp_v1::StopReason>>::default();
+        let thread_of = |session_id: &str| {
+            sessions
                 .borrow()
-                .get(&acp_v2::SessionId::new(event.session_id))
-                .map(|session| session.thread.clone());
-            let Some(thread) = thread else {
-                continue;
-            };
-            let notice = acp_v2::Notice::new(
-                acp_v2::NoticeSeverity::Warning,
-                format!("ACP extension not running: {}", event.extensions.join(", ")),
-            )
-            .description("It failed or stopped responding. The conversation goes on without it.");
-            thread
-                .update(cx, |thread, cx| thread.push_notice(notice, cx))
-                .ok();
+                .get(&acp_v2::SessionId::new(session_id))
+                .map(|session| session.thread.clone())
+        };
+        while let Some(event) = events.next().await {
+            match event {
+                ThreadEvent::Bypassed {
+                    session_id,
+                    extensions,
+                } => {
+                    let Some(thread) = thread_of(&session_id) else {
+                        continue;
+                    };
+                    let notice = acp_v2::Notice::new(
+                        acp_v2::NoticeSeverity::Warning,
+                        format!("ACP extension not running: {}", extensions.join(", ")),
+                    )
+                    .description(
+                        "It failed or stopped responding. The conversation goes on without it.",
+                    );
+                    thread
+                        .update(cx, |thread, cx| thread.push_notice(notice, cx))
+                        .ok();
+                }
+                ThreadEvent::TurnStarted { session_id } => {
+                    let Some(thread) = thread_of(&session_id).filter(|_| track_turns) else {
+                        continue;
+                    };
+                    let (sender, receiver) = oneshot::channel();
+                    turns.insert(session_id, sender);
+                    thread
+                        .update(cx, |thread, cx| thread.track_external_turn(receiver, cx))
+                        .ok();
+                }
+                ThreadEvent::TurnEnded {
+                    session_id,
+                    stop_reason,
+                } => {
+                    let Some(sender) = turns.remove(&session_id) else {
+                        continue;
+                    };
+                    let stop_reason = stop_reason
+                        .and_then(|reason| serde_json::from_value(Value::String(reason)).ok())
+                        .unwrap_or(acp_v1::StopReason::EndTurn);
+                    sender.send(stop_reason).ok();
+                }
+            }
         }
     })
 }
@@ -371,7 +419,7 @@ struct Edges {
     agent_sink: LineSink,
     client_lines: mpsc::UnboundedReceiver<String>,
     to_client: mpsc::UnboundedSender<io::Result<String>>,
-    bypassed: mpsc::UnboundedSender<Bypassed>,
+    thread_events: mpsc::UnboundedSender<ThreadEvent>,
 }
 
 struct Connection {
@@ -380,7 +428,7 @@ struct Connection {
     to_client: mpsc::UnboundedSender<io::Result<String>>,
     /// `None` once the client is done: the agent's input is then closed.
     to_agent: Option<mpsc::UnboundedSender<String>>,
-    bypassed: mpsc::UnboundedSender<Bypassed>,
+    thread_events: mpsc::UnboundedSender<ThreadEvent>,
 }
 
 impl Connection {
@@ -414,11 +462,29 @@ impl Connection {
                     extensions,
                 } => {
                     if let Value::String(session_id) = session_id {
-                        let event = Bypassed {
+                        let event = ThreadEvent::Bypassed {
                             session_id,
                             extensions,
                         };
-                        self.bypassed.unbounded_send(event).ok();
+                        self.thread_events.unbounded_send(event).ok();
+                    }
+                }
+                Output::TurnStarted { session_id } => {
+                    if let Value::String(session_id) = session_id {
+                        let event = ThreadEvent::TurnStarted { session_id };
+                        self.thread_events.unbounded_send(event).ok();
+                    }
+                }
+                Output::TurnEnded {
+                    session_id,
+                    stop_reason,
+                } => {
+                    if let Value::String(session_id) = session_id {
+                        let event = ThreadEvent::TurnEnded {
+                            session_id,
+                            stop_reason,
+                        };
+                        self.thread_events.unbounded_send(event).ok();
                     }
                 }
             }
@@ -453,7 +519,7 @@ async fn run(
         mut agent_sink,
         mut client_lines,
         to_client,
-        bypassed,
+        thread_events,
     } = edges;
 
     // Each port yields its lines, then `None` once closed. The output of `read` instances is
@@ -508,7 +574,7 @@ async fn run(
         instances: running,
         to_client,
         to_agent: Some(to_agent),
-        bypassed,
+        thread_events,
     };
     let mut agent_lines = agent_lines.fuse();
     loop {
@@ -610,7 +676,7 @@ mod tests {
         from_router: mpsc::UnboundedReceiver<io::Result<String>>,
         agent: mpsc::UnboundedSender<io::Result<String>>,
         agent_in: mpsc::UnboundedReceiver<String>,
-        bypassed: mpsc::UnboundedReceiver<Bypassed>,
+        thread_events: mpsc::UnboundedReceiver<ThreadEvent>,
         _routing: Task<()>,
     }
 
@@ -625,20 +691,20 @@ mod tests {
         let agent_sink = agent_sink.sink_map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
         let (client, client_lines) = mpsc::unbounded();
         let (to_client, from_router) = mpsc::unbounded();
-        let (bypassed_tx, bypassed) = mpsc::unbounded();
+        let (thread_events_tx, thread_events) = mpsc::unbounded();
         let edges = Edges {
             agent_lines: agent_lines.boxed(),
             agent_sink: Box::pin(agent_sink),
             client_lines,
             to_client,
-            bypassed: bypassed_tx,
+            thread_events: thread_events_tx,
         };
         TestEdges {
             client,
             from_router,
             agent,
             agent_in,
-            bypassed,
+            thread_events,
             _routing: executor.spawn(run(instances, not_started, edges, executor.clone())),
         }
     }
@@ -668,9 +734,15 @@ mod tests {
         cx.run_until_parked();
         edges.client.unbounded_send(prompt(2)).unwrap();
         assert_eq!(edges.agent_in.next().await, Some(prompt(2)));
-        let bypassed = edges.bypassed.next().await.unwrap();
-        assert_eq!(bypassed.session_id, "s");
-        assert_eq!(bypassed.extensions, vec!["test".to_string()]);
+        let Some(ThreadEvent::Bypassed {
+            session_id,
+            extensions,
+        }) = edges.thread_events.next().await
+        else {
+            panic!("expected a bypass");
+        };
+        assert_eq!(session_id, "s");
+        assert_eq!(extensions, vec!["test".to_string()]);
         assert_eq!(fake.client_in.next().await, None);
     }
 
@@ -740,7 +812,10 @@ mod tests {
 
         edges.client.unbounded_send(prompt(1)).unwrap();
         assert_eq!(edges.agent_in.next().await, Some(prompt(1)));
-        let bypassed = edges.bypassed.next().await.unwrap();
-        assert_eq!(bypassed.extensions, vec!["missing".to_string()]);
+        let Some(ThreadEvent::Bypassed { extensions, .. }) = edges.thread_events.next().await
+        else {
+            panic!("expected a bypass");
+        };
+        assert_eq!(extensions, vec!["missing".to_string()]);
     }
 }

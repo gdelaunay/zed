@@ -48,8 +48,8 @@ pub(super) struct StdioProcess {
     // The connection owns when this starts and when it is cancelled.
     pub stderr: BoxFuture<'static, Result<()>>,
     pub debug_log: AcpDebugLog,
-    /// Bypassed ACP extensions, to warn the sessions' threads about.
-    pub bypassed_extensions: mpsc::UnboundedReceiver<extensions::Bypassed>,
+    /// What ACP extensions do that the sessions' threads show.
+    pub extension_events: mpsc::UnboundedReceiver<extensions::ThreadEvent>,
 }
 
 pub(super) fn spawn_stdio(
@@ -133,7 +133,7 @@ pub(super) fn spawn_stdio(
     let extensions::Wrapped {
         incoming,
         outgoing,
-        bypassed: bypassed_extensions,
+        thread_events: extension_events,
     } = extensions::wrap(incoming, outgoing, local_root, debug_log.clone(), cx);
     let incoming = incoming
         .inspect({
@@ -178,7 +178,7 @@ pub(super) fn spawn_stdio(
         outgoing,
         stderr,
         debug_log,
-        bypassed_extensions,
+        extension_events,
     })
 }
 

@@ -4591,6 +4591,64 @@ impl AcpThread {
         )
     }
 
+    /// A prompt turn that an ACP extension started on this session, seen in the flow rather than
+    /// submitted by Zed. Where the agent does not report its activity, it is tracked like Zed's
+    /// own turns, so that the thread shows it running and can stop it. `stop_reason` resolves
+    /// when the agent answers the prompt.
+    pub fn track_external_turn(
+        &mut self,
+        stop_reason: oneshot::Receiver<acp_v1::StopReason>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uses_reported_activity() || self.running_turn.is_some() {
+            return;
+        }
+        self.turn_id += 1;
+        let turn_id = self.turn_id;
+        let first_entry_index = self.entries.len().saturating_sub(1);
+        self.running_turn = Some(RunningTurn {
+            id: turn_id,
+            first_entry_index,
+            send_task: cx.spawn(async move |this, cx| {
+                let stop_reason = stop_reason
+                    .await
+                    .ok()
+                    .and_then(|reason| stop_reason_from_v1(&reason));
+                this.update(cx, |this, cx| {
+                    // Stopping the thread already took the turn.
+                    if !this
+                        .running_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.id == turn_id)
+                    {
+                        return;
+                    }
+                    this.running_turn.take();
+                    this.flush_streaming_text(cx);
+                    this.shrink_message_source_capacity(first_entry_index);
+                    this.set_foreground_state(
+                        acp_v2::StateUpdate::Idle(
+                            acp_v2::IdleStateUpdate::new().stop_reason(stop_reason.clone()),
+                        ),
+                        cx,
+                    );
+                    cx.emit(AcpThreadEvent::StatusChanged);
+                    cx.emit(AcpThreadEvent::Stopped {
+                        activity_generation: this.activity.generation(),
+                        activity_duration: this.activity.duration(),
+                        stop_reason,
+                    });
+                })
+                .ok();
+            }),
+        });
+        self.set_foreground_state(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            cx,
+        );
+        cx.emit(AcpThreadEvent::StatusChanged);
+    }
+
     pub fn foreground_state(&self) -> Option<&acp_v2::StateUpdate> {
         self.activity.state()
     }
@@ -12475,6 +12533,37 @@ mod tests {
         } else {
             thread.append_message_chunk(kind, chunk, cx)
         }
+    }
+
+    #[gpui::test]
+    async fn test_external_turn_runs_until_the_agent_answers(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("legacy session");
+        let (stop_reason, receiver) = oneshot::channel();
+        thread.update(cx, |thread, cx| thread.track_external_turn(receiver, cx));
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+
+        stop_reason
+            .send(acp_v1::StopReason::EndTurn)
+            .expect("turn still tracked");
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+        });
     }
 
     #[gpui::test]

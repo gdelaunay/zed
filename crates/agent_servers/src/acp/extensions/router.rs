@@ -1,14 +1,19 @@
 //! The client side of the ACP extensions contract for one connection, independent of processes
 //! and streams: lines come in through the `from_*` methods, and what must be written comes back
-//! as [`Output`]s, in order. Supports `read` (tap) and `intercept` (inline) extensions.
+//! as [`Output`]s, in order.
+//!
+//! Ids authored by the client and the agent go through untouched. Requests authored by an `act`
+//! instance get an id in the router's namespace (`acp-ext:<index>:<sequence>`), which cannot
+//! collide with the edges' ids, and get their own id back on delivery.
 
 use collections::HashMap;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Level {
     Read,
+    Act,
     Intercept,
 }
 
@@ -16,13 +21,14 @@ impl Level {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Level::Read => "read",
+            Level::Act => "act",
             Level::Intercept => "intercept",
         }
     }
 }
 
 /// An instance's port: the client port (its standard I/O) or its agent port.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Port {
     Client,
     Agent,
@@ -42,6 +48,109 @@ pub(crate) enum Output {
         session_id: Value,
         extensions: Vec<String>,
     },
+    /// An `act` instance prompted the agent: a turn Zed did not start.
+    TurnStarted {
+        session_id: Value,
+    },
+    /// The agent answered that prompt.
+    TurnEnded {
+        session_id: Value,
+        stop_reason: Option<String>,
+    },
+}
+
+const ROUTER_ID_PREFIX: &str = "acp-ext:";
+
+/// A line, with its JSON-RPC object when it is one.
+struct Message {
+    line: String,
+    object: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Request,
+    Notification,
+    Response,
+    Other,
+}
+
+impl Message {
+    fn parse(line: String) -> Self {
+        let object = match serde_json::from_str(&line) {
+            Ok(Value::Object(object)) => Some(object),
+            _ => None,
+        };
+        Self { line, object }
+    }
+
+    fn from_value(value: Value) -> Self {
+        Self::parse(value.to_string())
+    }
+
+    /// Anything that is neither a request, a notification nor a response goes through untracked.
+    fn kind(&self) -> Kind {
+        let Some(object) = &self.object else {
+            return Kind::Other;
+        };
+        match (object.contains_key("method"), object.get("id")) {
+            (true, Some(id)) if !id.is_null() => Kind::Request,
+            (true, _) => Kind::Notification,
+            (false, Some(_)) => Kind::Response,
+            (false, None) => Kind::Other,
+        }
+    }
+
+    /// The map key of the message's id: `1` and `"1"` are different ids.
+    fn key(&self) -> String {
+        key(self.id().unwrap_or(&Value::Null))
+    }
+
+    fn id(&self) -> Option<&Value> {
+        self.object.as_ref()?.get("id")
+    }
+
+    fn method(&self) -> Option<&str> {
+        self.object.as_ref()?.get("method")?.as_str()
+    }
+
+    fn param(&self, name: &str) -> Option<&Value> {
+        self.object.as_ref()?.get("params")?.get(name)
+    }
+
+    fn with_id(&self, id: Value) -> Self {
+        let mut object = self.object.clone().unwrap_or_default();
+        object.insert("id".into(), id);
+        Self::from_value(Value::Object(object))
+    }
+
+    fn with_param(&self, name: &str, value: Value) -> Self {
+        let mut object = self.object.clone().unwrap_or_default();
+        if let Some(Value::Object(params)) = object.get_mut("params") {
+            params.insert(name.into(), value);
+        }
+        Self::from_value(Value::Object(object))
+    }
+
+    /// The session of a `session/prompt` request.
+    fn prompted_session(&self) -> Option<&Value> {
+        if self.kind() != Kind::Request || self.method() != Some("session/prompt") {
+            return None;
+        }
+        self.param("sessionId")
+    }
+}
+
+fn key(id: &Value) -> String {
+    id.to_string()
+}
+
+fn error_response(id: &Value, extension: &str) -> Message {
+    Message::from_value(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32603, "message": format!("ACP extension {extension} failed") },
+    }))
 }
 
 struct Instance {
@@ -62,55 +171,31 @@ impl Instance {
     }
 }
 
+/// A request authored by an `act` instance, under its router id.
+struct Authored {
+    instance: usize,
+    original_id: Value,
+    /// Where the response goes back.
+    port: Port,
+    /// The session of a prompt: a turn that ends with the response.
+    turn: Option<Value>,
+}
+
 pub(crate) struct Router {
     instances: Vec<Instance>,
     /// Indices of the intercepting instances, client side first.
     inline: Vec<usize>,
+    /// Indices of the `read` and `act` instances.
+    taps: Vec<usize>,
+    /// By router id.
+    authored: HashMap<String, Authored>,
+    /// Router ids by instance, port and the instance's own id.
+    router_ids: HashMap<(usize, Port, String), Value>,
+    sequence: u64,
     /// Extensions bypassed so far, in order, including those that never started.
     bypassed: Vec<String>,
     /// How many of them each session was told about, by session id.
     told: HashMap<String, usize>,
-}
-
-enum Kind {
-    Request(Value),
-    Response(Value),
-    Other,
-}
-
-/// Requests and responses carry an id; anything else, valid or not, goes through untracked.
-fn kind(line: &str) -> Kind {
-    let Ok(Value::Object(message)) = serde_json::from_str::<Value>(line) else {
-        return Kind::Other;
-    };
-    match (message.get("id"), message.contains_key("method")) {
-        (Some(id), true) if !id.is_null() => Kind::Request(id.clone()),
-        (Some(id), false) => Kind::Response(id.clone()),
-        _ => Kind::Other,
-    }
-}
-
-/// The session of a `session/prompt` request.
-fn prompted_session(line: &str) -> Option<Value> {
-    let Ok(Value::Object(mut message)) = serde_json::from_str::<Value>(line) else {
-        return None;
-    };
-    if message.get("method")?.as_str()? != "session/prompt" {
-        return None;
-    }
-    match message.remove("params")? {
-        Value::Object(mut params) => params.remove("sessionId"),
-        _ => None,
-    }
-}
-
-fn error_response(id: &Value, extension: &str) -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": -32603, "message": format!("ACP extension {extension} failed") },
-    })
-    .to_string()
 }
 
 impl Router {
@@ -128,15 +213,18 @@ impl Router {
                 stall_timeout,
             })
             .collect();
-        let inline = instances
+        let (inline, taps) = instances
             .iter()
             .enumerate()
-            .filter(|(_, instance)| instance.level == Level::Intercept)
-            .map(|(index, _)| index)
-            .collect();
+            .map(|(index, instance)| (index, instance.level))
+            .partition::<Vec<_>, _>(|(_, level)| *level == Level::Intercept);
         Self {
             instances,
-            inline,
+            inline: inline.into_iter().map(|(index, _)| index).collect(),
+            taps: taps.into_iter().map(|(index, _)| index).collect(),
+            authored: HashMap::default(),
+            router_ids: HashMap::default(),
+            sequence: 0,
             bypassed: Vec::new(),
             told: HashMap::default(),
         }
@@ -150,21 +238,23 @@ impl Router {
     /// A line from the client edge, toward the agent.
     pub(crate) fn from_client(&mut self, line: String, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        if let Some(session_id) = prompted_session(&line) {
-            self.tell_bypassed(session_id, &mut out);
+        let message = Message::parse(line);
+        if let Some(session_id) = message.prompted_session() {
+            self.tell_bypassed(session_id.clone(), &mut out);
         }
-        self.toward_agent(line, 0, now, &mut out);
+        self.toward_agent(message, 0, None, now, &mut out);
         out
     }
 
     /// A line from the agent edge, toward the client.
     pub(crate) fn from_agent(&mut self, line: String, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        self.toward_client(line, self.inline.len(), now, &mut out);
+        let before = self.inline.len();
+        self.toward_client(Message::parse(line), before, None, now, &mut out);
         out
     }
 
-    /// A line an instance emitted on one of its ports. The output of `read` instances is discarded.
+    /// A line an instance emitted on one of its ports.
     pub(crate) fn from_instance(
         &mut self,
         index: usize,
@@ -173,36 +263,20 @@ impl Router {
         now: Instant,
     ) -> Vec<Output> {
         let mut out = Vec::new();
-        let Some(instance) = self.instances.get_mut(index) else {
+        let Some(level) = self
+            .instances
+            .get(index)
+            .filter(|instance| instance.alive)
+            .map(|instance| instance.level)
+        else {
             return out;
         };
-        if !instance.alive || instance.level == Level::Read {
-            return out;
-        }
-        // A request leaves `held` once answered, or forwarded under the same id: its response
-        // then comes from further down the chain, even if this instance fails meanwhile.
-        let (answered, forwarded) = match port {
-            Port::Client => (Port::Client, Port::Agent),
-            Port::Agent => (Port::Agent, Port::Client),
-        };
-        match kind(&line) {
-            Kind::Response(id) => {
-                instance.held(answered).remove(&id.to_string());
-            }
-            Kind::Request(id) => {
-                instance.held(forwarded).remove(&id.to_string());
-            }
-            Kind::Other => {}
-        }
-        // Any output restarts the clock while the instance still holds requests.
-        let holding = instance.held.iter().any(|held| !held.is_empty());
-        instance.waiting_since = holding.then_some(now);
-        let Some(position) = self.position(index) else {
-            return out;
-        };
-        match port {
-            Port::Client => self.toward_client(line, position, now, &mut out),
-            Port::Agent => self.toward_agent(line, position + 1, now, &mut out),
+        let message = Message::parse(line);
+        match (level, port) {
+            (Level::Read, _) => {}
+            (Level::Intercept, _) => self.from_inline(index, port, message, now, &mut out),
+            (Level::Act, Port::Agent) => self.act_toward_agent(index, message, now, &mut out),
+            (Level::Act, Port::Client) => self.act_toward_client(index, message, now, &mut out),
         }
         out
     }
@@ -224,8 +298,8 @@ impl Router {
             .collect()
     }
 
-    /// An instance exited, stalled or fell behind: it is bypassed, and the requests it held are
-    /// answered with an error so that each still gets its response.
+    /// An instance exited, stalled or fell behind: it is bypassed, and the requests an
+    /// intercepting one held are answered with an error so that each still gets its response.
     pub(crate) fn fail(&mut self, index: usize, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         let Some(instance) = self.instances.get_mut(index) else {
@@ -245,10 +319,12 @@ impl Router {
         };
         // Requests from the client side are answered toward the client, and vice versa.
         for request_id in toward_agent.values() {
-            self.toward_client(error_response(request_id, &id), position, now, &mut out);
+            let response = error_response(request_id, &id);
+            self.toward_client(response, position, None, now, &mut out);
         }
         for request_id in toward_client.values() {
-            self.toward_agent(error_response(request_id, &id), position + 1, now, &mut out);
+            let response = error_response(request_id, &id);
+            self.toward_agent(response, position + 1, None, now, &mut out);
         }
         out
     }
@@ -271,69 +347,311 @@ impl Router {
         })
     }
 
-    /// Into the chain toward the agent, from the `from`-th intercepting instance on.
-    fn toward_agent(&mut self, line: String, from: usize, now: Instant, out: &mut Vec<Output>) {
+    /// Into the chain toward the agent, from the `from`-th intercepting instance on. `author`:
+    /// the `act` instance that authored a notification, spared its copy. Once through an
+    /// interceptor, the message is the interceptor's: the author is no longer tracked.
+    fn toward_agent(
+        &mut self,
+        message: Message,
+        from: usize,
+        author: Option<usize>,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
         match self.next_alive(from..self.inline.len()) {
             Some(index) => {
-                self.hold(index, Port::Client, &line, now);
+                self.hold(index, Port::Client, &message, now);
                 out.push(Output::ToInstance {
                     index,
                     port: Port::Client,
-                    line,
+                    line: message.line,
                 });
             }
-            None => {
-                self.copy(Port::Client, &line, out);
-                out.push(Output::ToAgent(line));
-            }
+            None => self.deliver_to_agent(message, author, out),
         }
     }
 
     /// Into the chain toward the client, from the instance before the `before`-th intercepting
     /// one, backward.
-    fn toward_client(&mut self, line: String, before: usize, now: Instant, out: &mut Vec<Output>) {
+    fn toward_client(
+        &mut self,
+        message: Message,
+        before: usize,
+        author: Option<usize>,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
         match self.next_alive((0..before.min(self.inline.len())).rev()) {
             Some(index) => {
-                self.hold(index, Port::Agent, &line, now);
+                self.hold(index, Port::Agent, &message, now);
                 out.push(Output::ToInstance {
                     index,
                     port: Port::Agent,
-                    line,
+                    line: message.line,
                 });
             }
-            None => {
-                self.copy(Port::Agent, &line, out);
-                out.push(Output::ToClient(line));
-            }
+            None => self.deliver_to_client(message, author, out),
         }
     }
 
-    fn hold(&mut self, index: usize, port: Port, line: &str, now: Instant) {
-        let Kind::Request(id) = kind(line) else {
+    /// Whatever an intercepting instance emits is the flow.
+    fn from_inline(
+        &mut self,
+        index: usize,
+        port: Port,
+        message: Message,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
+        // A request leaves `held` once answered, or forwarded under the same id: its response
+        // then comes from further down the chain, even if this instance fails meanwhile.
+        let (answered, forwarded) = match port {
+            Port::Client => (Port::Client, Port::Agent),
+            Port::Agent => (Port::Agent, Port::Client),
+        };
+        let Some(instance) = self.instances.get_mut(index) else {
+            return;
+        };
+        match message.kind() {
+            Kind::Response => {
+                instance.held(answered).remove(&message.key());
+            }
+            Kind::Request => {
+                instance.held(forwarded).remove(&message.key());
+            }
+            Kind::Notification | Kind::Other => {}
+        }
+        // Any output restarts the clock while the instance still holds requests.
+        let holding = instance.held.iter().any(|held| !held.is_empty());
+        instance.waiting_since = holding.then_some(now);
+        let Some(position) = self.position(index) else {
+            return;
+        };
+        match port {
+            Port::Client => self.toward_client(message, position, None, now, out),
+            Port::Agent => self.toward_agent(message, position + 1, None, now, out),
+        }
+    }
+
+    fn hold(&mut self, index: usize, port: Port, message: &Message, now: Instant) {
+        let (Kind::Request, Some(id)) = (message.kind(), message.id()) else {
             return;
         };
         if let Some(instance) = self.instances.get_mut(index) {
-            instance.held(port).insert(id.to_string(), id);
+            instance.held(port).insert(key(id), id.clone());
             instance.waiting_since.get_or_insert(now);
         }
     }
 
-    /// Tap copies, as delivered: toward the agent on the client port, toward the client on
-    /// the agent port.
-    fn copy(&self, port: Port, line: &str, out: &mut Vec<Output>) {
-        for (index, instance) in self.instances.iter().enumerate() {
-            if instance.alive && instance.level == Level::Read {
+    fn deliver_to_agent(&mut self, message: Message, author: Option<usize>, out: &mut Vec<Output>) {
+        if message.kind() == Kind::Response
+            && let Some(request) = self.take_authored(&message.key(), Port::Client)
+        {
+            // The client answered an `act` instance's request.
+            self.copy(Port::Client, &message, Some(request.instance), out);
+            self.to_author(&request, message.with_id(request.original_id.clone()), out);
+            return;
+        }
+        let author = author.or_else(|| self.author_of(&message));
+        self.copy(Port::Client, &message, author, out);
+        out.push(Output::ToAgent(message.line));
+    }
+
+    fn deliver_to_client(
+        &mut self,
+        message: Message,
+        author: Option<usize>,
+        out: &mut Vec<Output>,
+    ) {
+        if message.kind() == Kind::Response
+            && let Some(request) = self.take_authored(&message.key(), Port::Agent)
+        {
+            // The agent answered an `act` instance's request.
+            if let Some(session_id) = request.turn.clone() {
+                let stop_reason = message
+                    .object
+                    .as_ref()
+                    .and_then(|object| object.get("result")?.get("stopReason")?.as_str())
+                    .map(str::to_string);
+                out.push(Output::TurnEnded {
+                    session_id,
+                    stop_reason,
+                });
+            }
+            self.copy(Port::Agent, &message, Some(request.instance), out);
+            self.to_author(&request, message.with_id(request.original_id.clone()), out);
+            return;
+        }
+        let author = author.or_else(|| self.author_of(&message));
+        self.copy(Port::Agent, &message, author, out);
+        out.push(Output::ToClient(message.line));
+    }
+
+    /// Tap copies, as delivered: toward the agent on the client port, toward the client on the
+    /// agent port. An instance does not get copies of its own messages.
+    fn copy(&self, port: Port, message: &Message, except: Option<usize>, out: &mut Vec<Output>) {
+        for &index in &self.taps {
+            if self.is_alive(index) && Some(index) != except {
                 out.push(Output::ToInstance {
                     index,
                     port,
-                    line: line.to_string(),
+                    line: message.line.clone(),
                 });
             }
         }
     }
 
+    /// The `act` instance that authored a request, if any.
+    fn author_of(&self, message: &Message) -> Option<usize> {
+        if message.kind() != Kind::Request {
+            return None;
+        }
+        self.authored
+            .get(&message.key())
+            .map(|request| request.instance)
+    }
+
+    /// Emitted on its agent port: requests and notifications as the client could.
+    fn act_toward_agent(
+        &mut self,
+        index: usize,
+        message: Message,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
+        match message.kind() {
+            Kind::Request => {
+                let turn = message.prompted_session().cloned();
+                let id = self.router_id(index, Port::Agent, &message, turn.clone());
+                if let Some(session_id) = turn {
+                    out.push(Output::TurnStarted { session_id });
+                }
+                self.toward_agent(message.with_id(id), 0, None, now, out);
+            }
+            Kind::Notification => {
+                let message = self.translate_cancel(index, Port::Agent, message);
+                self.toward_agent(message, 0, Some(index), now, out);
+            }
+            Kind::Response => self.discard(index, &message, "a response to no open question"),
+            Kind::Other => self.discard(index, &message, "not a JSON-RPC message"),
+        }
+    }
+
+    /// Emitted on its client port: notifications adding to the conversation, and the client's
+    /// own `_` methods.
+    fn act_toward_client(
+        &mut self,
+        index: usize,
+        message: Message,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
+        let before = self.inline.len();
+        match message.kind() {
+            Kind::Notification if message.method() == Some("$/cancel_request") => {
+                // It may only cancel its own requests: the others are the agent's to cancel.
+                let own = message.param("requestId").is_some_and(|id| {
+                    self.router_ids
+                        .contains_key(&(index, Port::Client, key(id)))
+                });
+                if !own {
+                    self.discard(
+                        index,
+                        &message,
+                        "a cancellation of a request it did not send",
+                    );
+                    return;
+                }
+                let message = self.translate_cancel(index, Port::Client, message);
+                self.toward_client(message, before, Some(index), now, out);
+            }
+            Kind::Notification => self.toward_client(message, before, Some(index), now, out),
+            Kind::Request
+                if message
+                    .method()
+                    .is_some_and(|method| method.starts_with('_')) =>
+            {
+                let id = self.router_id(index, Port::Client, &message, None);
+                self.toward_client(message.with_id(id), before, None, now, out);
+            }
+            Kind::Request | Kind::Response | Kind::Other => {
+                self.discard(index, &message, "not allowed toward the client")
+            }
+        }
+    }
+
+    fn discard(&self, index: usize, message: &Message, reason: &str) {
+        let extension = self
+            .instances
+            .get(index)
+            .map_or("?", |instance| instance.id.as_str());
+        log::warn!(
+            "ACP extension {extension}: message {} discarded: {reason}",
+            message.method().unwrap_or("response"),
+        );
+    }
+
+    /// A `$/cancel_request` an instance sends about its own request names it by its router id.
+    fn translate_cancel(&self, index: usize, port: Port, message: Message) -> Message {
+        if message.method() != Some("$/cancel_request") {
+            return message;
+        }
+        let router_id = message
+            .param("requestId")
+            .and_then(|id| self.router_ids.get(&(index, port, key(id))));
+        match router_id {
+            Some(router_id) => message.with_param("requestId", router_id.clone()),
+            None => message,
+        }
+    }
+
+    fn router_id(
+        &mut self,
+        index: usize,
+        port: Port,
+        message: &Message,
+        turn: Option<Value>,
+    ) -> Value {
+        self.sequence += 1;
+        let id = Value::String(format!("{ROUTER_ID_PREFIX}{index}:{}", self.sequence));
+        let original_id = message.id().cloned().unwrap_or_default();
+        self.router_ids
+            .insert((index, port, key(&original_id)), id.clone());
+        self.authored.insert(
+            key(&id),
+            Authored {
+                instance: index,
+                original_id,
+                port,
+                turn,
+            },
+        );
+        id
+    }
+
+    /// The `act` request a response answers, if it was sent on `port`; it is then forgotten.
+    fn take_authored(&mut self, router_id: &str, port: Port) -> Option<Authored> {
+        if self.authored.get(router_id)?.port != port {
+            return None;
+        }
+        let request = self.authored.remove(router_id)?;
+        self.router_ids
+            .remove(&(request.instance, request.port, key(&request.original_id)));
+        Some(request)
+    }
+
+    fn to_author(&self, request: &Authored, message: Message, out: &mut Vec<Output>) {
+        if self.is_alive(request.instance) {
+            out.push(Output::ToInstance {
+                index: request.instance,
+                port: request.port,
+                line: message.line,
+            });
+        }
+    }
+
     fn tell_bypassed(&mut self, session_id: Value, out: &mut Vec<Output>) {
-        let told = self.told.entry(session_id.to_string()).or_default();
+        let told = self.told.entry(key(&session_id)).or_default();
         if *told < self.bypassed.len() {
             out.push(Output::Bypassed {
                 session_id,
@@ -350,22 +668,43 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 
-    fn request(id: u64) -> String {
-        json!({ "jsonrpc": "2.0", "id": id, "method": "session/new", "params": {} }).to_string()
+    fn router(levels: &[Level]) -> Router {
+        Router::new(
+            levels
+                .iter()
+                .enumerate()
+                .map(|(index, &level)| (format!("extension{index}"), level, TIMEOUT))
+                .collect(),
+        )
     }
 
-    fn response(id: u64) -> String {
-        json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string()
+    fn request(id: impl Into<Value>, method: &str) -> String {
+        json!({ "jsonrpc": "2.0", "id": id.into(), "method": method, "params": {} }).to_string()
     }
 
-    fn prompt(id: u64, session: &str) -> String {
+    fn notification(method: &str, params: Value) -> String {
+        json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string()
+    }
+
+    fn response(id: impl Into<Value>) -> String {
+        json!({ "jsonrpc": "2.0", "id": id.into(), "result": {} }).to_string()
+    }
+
+    fn prompt(id: impl Into<Value>, session: &str) -> String {
         json!({
             "jsonrpc": "2.0",
-            "id": id,
+            "id": id.into(),
             "method": "session/prompt",
             "params": { "sessionId": session, "prompt": [] },
         })
         .to_string()
+    }
+
+    fn cancel(request_id: impl Into<Value>) -> String {
+        notification(
+            "$/cancel_request",
+            json!({ "requestId": request_id.into() }),
+        )
     }
 
     fn to_instance(index: usize, port: Port, line: &str) -> Output {
@@ -376,14 +715,16 @@ mod tests {
         }
     }
 
-    fn router(levels: &[Level]) -> Router {
-        Router::new(
-            levels
-                .iter()
-                .enumerate()
-                .map(|(index, &level)| (format!("extension{index}"), level, TIMEOUT))
-                .collect(),
-        )
+    fn parse(line: &str) -> Value {
+        serde_json::from_str(line).unwrap_or_default()
+    }
+
+    /// The only output, sent to the agent, parsed.
+    fn single_to_agent(outputs: &[Output]) -> Value {
+        match outputs {
+            [Output::ToAgent(line)] => parse(line),
+            other => panic!("expected a single line to the agent, got {other:?}"),
+        }
     }
 
     fn told(outputs: Vec<Output>) -> Option<(Value, Vec<String>)> {
@@ -401,8 +742,8 @@ mod tests {
         let mut router = router(&[]);
         let now = Instant::now();
         assert_eq!(
-            router.from_client(request(1), now),
-            [Output::ToAgent(request(1))]
+            router.from_client(request(1, "session/new"), now),
+            [Output::ToAgent(request(1, "session/new"))]
         );
         assert_eq!(
             router.from_agent(response(1), now),
@@ -411,15 +752,15 @@ mod tests {
     }
 
     #[test]
-    fn taps_get_copies_and_their_output_is_discarded() {
+    fn taps_get_copies_and_read_output_is_discarded() {
         let mut router = router(&[Level::Read, Level::Read]);
         let now = Instant::now();
         assert_eq!(
-            router.from_client(request(1), now),
+            router.from_client(request(1, "session/new"), now),
             [
-                to_instance(0, Port::Client, &request(1)),
-                to_instance(1, Port::Client, &request(1)),
-                Output::ToAgent(request(1))
+                to_instance(0, Port::Client, &request(1, "session/new")),
+                to_instance(1, Port::Client, &request(1, "session/new")),
+                Output::ToAgent(request(1, "session/new"))
             ]
         );
         assert_eq!(
@@ -432,7 +773,7 @@ mod tests {
         );
         assert!(
             router
-                .from_instance(0, Port::Agent, request(9), now)
+                .from_instance(0, Port::Agent, request(9, "session/new"), now)
                 .is_empty()
         );
     }
@@ -457,10 +798,10 @@ mod tests {
         let mut router = router(&[Level::Intercept, Level::Read, Level::Intercept]);
         let now = Instant::now();
         assert_eq!(
-            router.from_client(request(1), now),
-            [to_instance(0, Port::Client, &request(1))]
+            router.from_client(request(1, "session/new"), now),
+            [to_instance(0, Port::Client, &request(1, "session/new"))]
         );
-        let altered = json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "altered": true } }).to_string();
+        let altered = request(1, "session/load");
         assert_eq!(
             router.from_instance(0, Port::Agent, altered.clone(), now),
             [to_instance(2, Port::Client, &altered)]
@@ -493,21 +834,17 @@ mod tests {
     fn a_failed_interceptor_is_bypassed_and_its_held_requests_answered() {
         let mut router = router(&[Level::Intercept, Level::Intercept]);
         let now = Instant::now();
-        router.from_client(request(1), now);
-        router.from_instance(0, Port::Agent, request(1), now);
+        router.from_client(request(1, "session/new"), now);
+        router.from_instance(0, Port::Agent, request(1, "session/new"), now);
         // The second instance holds request 1 and fails: the error goes back through the first.
-        let error = error_response(&json!(1), "extension1");
+        let error = error_response(&json!(1), "extension1").line;
         assert_eq!(router.fail(1, now), [to_instance(0, Port::Agent, &error)]);
         assert!(!router.is_alive(1));
-        // The first instance had forwarded it: it holds nothing, and later messages skip the second.
+        // The first had forwarded it: it holds nothing, and later messages skip the second.
+        assert!(router.fail(0, now).is_empty());
         assert_eq!(
-            router.fail(0, now),
-            Vec::<Output>::new(),
-            "nothing held by the first"
-        );
-        assert_eq!(
-            router.from_client(request(2), now),
-            [Output::ToAgent(request(2))]
+            router.from_client(request(2, "session/new"), now),
+            [Output::ToAgent(request(2, "session/new"))]
         );
     }
 
@@ -515,15 +852,11 @@ mod tests {
     fn an_interceptor_holding_a_request_without_output_stalls() {
         let mut router = router(&[Level::Intercept]);
         let start = Instant::now();
-        router.from_client(request(1), start);
+        router.from_client(request(1, "session/new"), start);
         assert!(router.stalled(start + TIMEOUT / 2).is_empty());
         // Any output restarts the clock.
-        router.from_instance(
-            0,
-            Port::Client,
-            json!({ "jsonrpc": "2.0", "method": "session/update", "params": {} }).to_string(),
-            start + TIMEOUT / 2,
-        );
+        let update = notification("session/update", json!({}));
+        router.from_instance(0, Port::Client, update, start + TIMEOUT / 2);
         assert!(router.stalled(start + TIMEOUT).is_empty());
         assert_eq!(router.stalled(start + TIMEOUT * 2), [0]);
         // Once it answers, it holds nothing and cannot stall.
@@ -562,6 +895,159 @@ mod tests {
                 vec!["missing".to_string(), "extension1".to_string()]
             ))
         );
-        assert_eq!(told(router.from_client(request(5), now)), None);
+        assert_eq!(
+            told(router.from_client(request(5, "session/new"), now)),
+            None
+        );
+    }
+
+    #[test]
+    fn act_requests_get_a_router_id_and_their_own_id_back() {
+        let mut router = router(&[Level::Act, Level::Read]);
+        let now = Instant::now();
+        let outputs = router.from_instance(0, Port::Agent, request(1, "session/new"), now);
+        // The tap's copy and the agent's line carry the router id; the author gets no copy.
+        let [
+            Output::ToInstance {
+                index: 1,
+                line: copy,
+                ..
+            },
+            Output::ToAgent(sent),
+        ] = outputs.as_slice()
+        else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        let router_id = parse(sent)["id"].clone();
+        assert_eq!(router_id, json!("acp-ext:0:1"));
+        assert_eq!(parse(copy)["id"], router_id);
+
+        assert_eq!(
+            router.from_agent(response(router_id.clone()), now),
+            [
+                to_instance(1, Port::Agent, &response(router_id)),
+                to_instance(0, Port::Agent, &response(1)),
+            ],
+            "the client never sees it"
+        );
+    }
+
+    #[test]
+    fn act_prompts_are_reported_as_turns() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let outputs = router.from_instance(0, Port::Agent, prompt(1, "s"), now);
+        let [Output::TurnStarted { session_id }, Output::ToAgent(sent)] = outputs.as_slice() else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(session_id, &json!("s"));
+        let answer = json!({ "jsonrpc": "2.0", "id": parse(sent)["id"], "result": { "stopReason": "end_turn" } });
+        assert_eq!(
+            router.from_agent(answer.to_string(), now)[0],
+            Output::TurnEnded {
+                session_id: json!("s"),
+                stop_reason: Some("end_turn".into())
+            }
+        );
+    }
+
+    #[test]
+    fn act_cancellations_of_its_own_requests_are_translated() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let sent =
+            single_to_agent(&router.from_instance(0, Port::Agent, request(7, "session/new"), now));
+        assert_eq!(
+            router.from_instance(0, Port::Agent, cancel(7), now),
+            [Output::ToAgent(cancel(sent["id"].clone()))]
+        );
+
+        // Toward the client, it may only cancel its own requests.
+        let outputs = router.from_instance(0, Port::Client, request(3, "_zed/open_thread"), now);
+        let [Output::ToClient(sent)] = outputs.as_slice() else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(
+            router.from_instance(0, Port::Client, cancel(3), now),
+            [Output::ToClient(cancel(parse(sent)["id"].clone()))]
+        );
+        router.from_agent(request(8, "fs/read_text_file"), now);
+        assert!(
+            router
+                .from_instance(0, Port::Client, cancel(8), now)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn act_notifications_toward_the_client_are_not_copied_to_their_author() {
+        let mut router = router(&[Level::Act, Level::Read]);
+        let update = notification("session/update", json!({ "sessionId": "s" }));
+        assert_eq!(
+            router.from_instance(0, Port::Client, update.clone(), Instant::now()),
+            [
+                to_instance(1, Port::Agent, &update),
+                Output::ToClient(update)
+            ]
+        );
+    }
+
+    #[test]
+    fn act_client_methods_are_answered_back_on_its_client_port() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let outputs = router.from_instance(0, Port::Client, request(3, "_zed/open_thread"), now);
+        let [Output::ToClient(sent)] = outputs.as_slice() else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(
+            router.from_client(response(parse(sent)["id"].clone()), now),
+            [to_instance(0, Port::Client, &response(3))]
+        );
+    }
+
+    #[test]
+    fn act_output_it_may_not_author_is_discarded() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        router.from_client(request(1, "session/new"), now);
+        router.from_agent(request(5, "fs/read_text_file"), now);
+        // Answering for the agent, asking as the agent, answering for the client.
+        assert!(
+            router
+                .from_instance(0, Port::Client, response(1), now)
+                .is_empty()
+        );
+        assert!(
+            router
+                .from_instance(
+                    0,
+                    Port::Client,
+                    request(2, "session/request_permission"),
+                    now
+                )
+                .is_empty()
+        );
+        assert!(
+            router
+                .from_instance(0, Port::Agent, response(5), now)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn past_an_interceptor_a_notification_is_the_interceptors() {
+        let mut router = router(&[Level::Intercept, Level::Act]);
+        let now = Instant::now();
+        let session_cancel = notification("session/cancel", json!({ "sessionId": "s" }));
+        router.from_instance(1, Port::Agent, session_cancel.clone(), now);
+        assert_eq!(
+            router.from_instance(0, Port::Agent, session_cancel.clone(), now),
+            [
+                to_instance(1, Port::Client, &session_cancel),
+                Output::ToAgent(session_cancel)
+            ],
+            "the act extension sees it as the interceptor's"
+        );
     }
 }

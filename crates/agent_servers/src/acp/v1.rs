@@ -593,11 +593,12 @@ impl AcpConnection {
             outgoing,
             stderr,
             debug_log,
-            bypassed_extensions,
+            extension_events,
         } = transport::spawn_stdio(&project, command, cx)?;
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
-        super::extensions::warn_threads(bypassed_extensions, sessions.clone(), cx).detach();
+        // v1 agents do not report their activity: threads track the turns extensions start.
+        super::extensions::update_threads(extension_events, sessions.clone(), true, cx).detach();
 
         let (release_channel, version): (Option<&str>, String) = cx.update(|cx| {
             (

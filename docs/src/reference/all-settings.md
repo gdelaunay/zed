@@ -7191,11 +7191,11 @@ Both types also accept:
 
 ## ACP Extensions {#acp-extensions}
 
-- Description: Programs placed in front of every [external agent](../ai/external-agents.md), that observe or intercept its Agent Client Protocol (ACP) traffic. Applies to all external agents at once, without per-agent configuration.
+- Description: Programs placed in front of every [external agent](../ai/external-agents.md), that observe, act on, or intercept its Agent Client Protocol (ACP) traffic. Applies to all external agents at once, without per-agent configuration.
 - Setting: `acp_extensions`
 - Default: `[]`
 
-Each extension declares its ID and level in a manifest file. A `read` extension receives a copy of the traffic in both directions and cannot change it. An `intercept` extension sits inline and can modify, hold, or answer messages. Intercepting extensions are chained in list order.
+Each extension declares its ID and level in a manifest file. A `read` extension receives a copy of the traffic in both directions and cannot change it. An `act` extension also receives a copy, and can send its own requests and notifications to the agent, such as a prompt: the thread shows the turns it starts. An `intercept` extension sits inline and can modify, hold, or answer messages. Intercepting extensions are chained in list order.
 
 ```json [settings]
 {
