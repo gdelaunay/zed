@@ -9,7 +9,7 @@ use editor::{Editor, EditorElement, EditorStyle};
 use fs::Fs;
 use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyContext, ParentElement, PromptLevel, Render, RenderOnce, SharedString, Styled, Subscription,
+    KeyContext, ParentElement, Render, RenderOnce, SharedString, Styled, Subscription,
     TextStyle, UniformListScrollHandle, WeakEntity, Window, point, uniform_list,
 };
 use project::agent_server_store::{
@@ -19,7 +19,7 @@ use project::{AgentRegistryStore, RegistryAgent, RegistryExtension, RegistryExte
 use settings::{AcpExtensionSettingsContent, Settings, SettingsStore, update_settings_file};
 use theme_settings::ThemeSettings;
 use ui::{
-    ButtonStyle, Checkbox, Chip, ListItem, ListItemSpacing, Modal, ModalHeader, ScrollableHandle,
+    ButtonStyle, Chip, ListItem, ListItemSpacing, Modal, ModalHeader, ScrollableHandle,
     Section, Switch, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle,
     ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
 };
@@ -56,14 +56,6 @@ struct InstalledExtension {
     /// The level the user consented to.
     consented: Option<RegistryExtensionLevel>,
     fail_closed: bool,
-}
-
-/// What the user consents to for an extension.
-#[derive(Clone, Copy, Debug)]
-enum Consent {
-    Install,
-    /// The registry now declares a higher level than the one consented to.
-    Raise,
 }
 
 /// An ACP extension being installed from this page, until it is ready to run.
@@ -512,9 +504,7 @@ impl AgentRegistryPage {
                 )
                 .on_click(cx.listener({
                     let extension = extension.clone();
-                    move |this, _, window, cx| {
-                        this.ask_consent(extension.clone(), Consent::Install, window, cx)
-                    }
+                    move |this, _, _, cx| this.install_extension(extension.clone(), cx)
                 }))
                 .into_any_element(),
             (_, Some(_)) if needs_consent => h_flex()
@@ -525,12 +515,21 @@ impl AgentRegistryPage {
                         format!("Allow {}", extension.level.name()),
                     )
                     .style(ButtonStyle::Tinted(ui::TintColor::Warning))
-                    .on_click(cx.listener({
-                        let extension = extension.clone();
-                        move |this, _, window, cx| {
-                            this.ask_consent(extension.clone(), Consent::Raise, window, cx)
+                    .on_click({
+                        let id = id.clone();
+                        let level = extension.level.name().to_string();
+                        move |_, _, cx| {
+                            let id = id.clone();
+                            let level = level.clone();
+                            update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+                                for entry in settings.acp_extensions.iter_mut().flatten() {
+                                    if entry.registry.as_deref() == Some(id.as_str()) {
+                                        entry.level = Some(level.clone());
+                                    }
+                                }
+                            });
                         }
-                    })),
+                    }),
                 )
                 .child(remove_extension_button(button_id, id, cx))
                 .into_any_element(),
@@ -554,43 +553,28 @@ impl AgentRegistryPage {
                 let fs = <dyn Fs>::global(cx);
                 let toggle_id = id.clone();
                 let fail_closed_id = id.clone();
+                let (fail_icon, fail_title, fail_meta) = if fail_closed {
+                    (
+                        IconName::TextWrap,
+                        "Fail Closed",
+                        "If it crashes, the connection to the agent closes.",
+                    )
+                } else {
+                    (
+                        IconName::TextUnwrap,
+                        "Fail Open",
+                        "If it crashes, messages bypass it.",
+                    )
+                };
                 h_flex()
                     .gap_2()
-                    .when(
-                        extension.level == RegistryExtensionLevel::Intercept,
-                        |this| {
-                            this.child(
-                                Checkbox::new(
-                                    SharedString::from(format!("fail-closed-extension-{id}")),
-                                    fail_closed.into(),
-                                )
-                                .label("Close the connection if it fails")
-                                .label_size(LabelSize::Small)
-                                .on_click({
-                                    let fs = fs.clone();
-                                    move |state, _, cx| {
-                                        let id = fail_closed_id.clone();
-                                        let fail_closed = state == &ToggleState::Selected;
-                                        update_settings_file(fs.clone(), cx, move |settings, _| {
-                                            for entry in
-                                                settings.acp_extensions.iter_mut().flatten()
-                                            {
-                                                if entry.registry.as_deref() == Some(id.as_str()) {
-                                                    entry.fail_closed = Some(fail_closed);
-                                                }
-                                            }
-                                        });
-                                    }
-                                }),
-                            )
-                        },
-                    )
                     .child(
                         Switch::new(
                             SharedString::from(format!("enable-extension-{id}")),
                             enabled.into(),
                         )
                         .on_click({
+                            let fs = fs.clone();
                             move |state, _, cx| {
                                 let id = toggle_id.clone();
                                 let enabled = state == &ToggleState::Selected;
@@ -603,6 +587,33 @@ impl AgentRegistryPage {
                                 });
                             }
                         }),
+                    )
+                    .when(
+                        extension.level == RegistryExtensionLevel::Intercept,
+                        |this| {
+                            this.child(
+                                IconButton::new(
+                                    SharedString::from(format!("fail-closed-extension-{id}")),
+                                    fail_icon,
+                                )
+                                .style(ButtonStyle::OutlinedGhost)
+                                .icon_size(IconSize::Small)
+                                .tooltip(move |_, cx| {
+                                    Tooltip::with_meta(fail_title, None, fail_meta, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let id = fail_closed_id.clone();
+                                    update_settings_file(fs.clone(), cx, move |settings, _| {
+                                        for entry in settings.acp_extensions.iter_mut().flatten()
+                                        {
+                                            if entry.registry.as_deref() == Some(id.as_str()) {
+                                                entry.fail_closed = Some(!fail_closed);
+                                            }
+                                        }
+                                    });
+                                }),
+                            )
+                        },
                     )
                     .child(remove_extension_button(button_id, id, cx))
                     .into_any_element()
@@ -623,61 +634,20 @@ impl AgentRegistryPage {
         };
         render_card(
             &extension.distribution,
-            Some(Chip::new(extension.level.name())),
+            // Chip ids are their labels, which several extensions share: the tooltip needs its own.
+            Some(
+                div()
+                    .id(SharedString::from(format!("extension-level-{}", extension.id())))
+                    .tooltip({
+                        let level = extension.level;
+                        move |_, cx| Tooltip::simple(level_description(level), cx)
+                    })
+                    .child(Chip::new(extension.level.name()))
+                    .into_any_element(),
+            ),
             actions,
             notice,
         )
-    }
-
-    /// Asks the user to consent to the extension's level, then installs it or raises the
-    /// consented level.
-    fn ask_consent(
-        &mut self,
-        extension: RegistryExtension,
-        consent: Consent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = extension.distribution.name().clone();
-        let level = extension.level;
-        let (message, answer) = match consent {
-            Consent::Install => (format!("Install {name}?"), "Install"),
-            Consent::Raise => (
-                format!("Allow {name} at the {} level?", level.name()),
-                "Allow",
-            ),
-        };
-        let detail = format!(
-            "{name} runs with every external agent, at the {} level: {}",
-            level.name(),
-            level_description(level)
-        );
-        let response = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            Some(&detail),
-            &[answer, "Cancel"],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if response.await != Ok(0) {
-                return Ok(());
-            }
-            this.update(cx, |this, cx| match consent {
-                Consent::Install => this.install_extension(extension, cx),
-                Consent::Raise => {
-                    let id = extension.id().to_string();
-                    update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
-                        for entry in settings.acp_extensions.iter_mut().flatten() {
-                            if entry.registry.as_deref() == Some(id.as_str()) {
-                                entry.level = Some(level.name().to_string());
-                            }
-                        }
-                    });
-                }
-            })
-        })
-        .detach_and_log_err(cx);
     }
 
     /// Adds the extension to the settings and installs it now, rather than on its first run.
@@ -863,19 +833,19 @@ fn remove_extension_button(button_id: SharedString, id: String, cx: &App) -> But
         })
 }
 
-/// What a level lets an extension do, for the user to consent to.
+/// What a level lets an extension do.
 fn level_description(level: RegistryExtensionLevel) -> &'static str {
     match level {
         RegistryExtensionLevel::Read => {
-            "it sees every message between Zed and the agent, including your prompts, the \
+            "Sees every message between Zed and the agent, including your prompts, the \
              agent's answers and the files it reads."
         }
         RegistryExtensionLevel::Act => {
-            "it sees every message between Zed and the agent, and can send its own: prompt \
+            "Sees every message between Zed and the agent, and can send its own: prompt \
              the agent and answer its permission requests on your behalf."
         }
         RegistryExtensionLevel::Intercept => {
-            "it sees every message between Zed and the agent, and can change or block any of \
+            "Sees every message between Zed and the agent, and can change or block any of \
              them before they arrive."
         }
     }
@@ -884,7 +854,7 @@ fn level_description(level: RegistryExtensionLevel) -> &'static str {
 /// A registry entry: an agent, or an extension with its level as `badge`.
 fn render_card(
     agent: &RegistryAgent,
-    badge: Option<Chip>,
+    badge: Option<AnyElement>,
     actions: AnyElement,
     notice: Option<(SharedString, Color)>,
 ) -> AgentRegistryCard {

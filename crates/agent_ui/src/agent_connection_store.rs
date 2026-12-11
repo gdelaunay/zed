@@ -340,17 +340,21 @@ impl AgentConnectionStore {
             return;
         }
         self.acp_extensions = acp_extensions.clone();
+        let mut removed = Vec::new();
         self.entries.retain(|key, entry| match key {
             Agent::Custom { .. } => {
                 entry.update(cx, |_, cx| {
                     cx.emit(AgentConnectionEntryEvent::AcpExtensionsChanged)
                 });
+                removed.push(entry.clone());
                 false
             }
             Agent::NativeAgent => true,
             #[cfg(any(test, feature = "test-support"))]
             Agent::Stub => true,
         });
+        // A released entity's subscriptions are dropped before its pending events are delivered.
+        cx.defer(move |_| drop(removed));
         cx.notify();
     }
 
