@@ -790,7 +790,7 @@ impl From<&str> for LanguageModelProviderSetting {
 }
 
 /// An ACP extension: a program placed in front of every external agent, that observes
-/// (`read`) the ACP flow.
+/// (`read`) or intercepts (`intercept`) the ACP flow.
 #[with_fallible_options]
 #[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct AcpExtensionSettingsContent {
@@ -806,6 +806,11 @@ pub struct AcpExtensionSettingsContent {
     pub env: HashMap<String, String>,
     /// Default: true
     pub enabled: Option<bool>,
+    /// Seconds an intercepting extension may hold a request without emitting anything before
+    /// it is bypassed. Values below 1 count as 1.
+    ///
+    /// Default: 30
+    pub stall_timeout: Option<u64>,
 }
 
 #[with_fallible_options]

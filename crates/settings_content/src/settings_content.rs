@@ -375,7 +375,8 @@ pub struct SettingsContent {
 
     pub agent: Option<AgentSettingsContent>,
     pub agent_servers: Option<AllAgentServersSettings>,
-    /// ACP extensions, applied to every external agent.
+    /// ACP extensions, applied to every external agent. Intercepting extensions are chained in
+    /// this order.
     pub acp_extensions: Option<Vec<AcpExtensionSettingsContent>>,
 
     /// Configuration of audio in Zed.

@@ -58,7 +58,7 @@ pub(crate) fn render_acp_extensions_page(
         .overflow_y_scroll()
         .child(Label::new("ACP Extensions"))
         .child(
-            Label::new("Programs that observe every external agent's ACP traffic.")
+            Label::new("Programs that observe or intercept every external agent's ACP traffic.")
                 .size(LabelSize::Small)
                 .color(Color::Muted),
         )

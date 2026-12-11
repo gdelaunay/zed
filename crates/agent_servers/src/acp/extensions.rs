@@ -1,11 +1,11 @@
-//! ACP extensions: programs placed in front of every external agent, which observe (`read`) its
-//! ACP flow, using ACP only. Declared in the `acp_extensions` user setting; listing an extension
+//! ACP extensions: programs placed in front of every external agent, which observe (`read`) or
+//! intercept (`intercept`) its ACP flow, using ACP only. Declared in the `acp_extensions` user setting; listing an extension
 //! there is the user's consent to its declared level.
 //!
 //! For each connection, every enabled extension gets its own instance. Its client port is its
 //! standard I/O; its agent port is a local endpoint whose path it reads in
 //! `ACP_EXTENSION_AGENT_PORT`. The flow never depends on an extension: one that fails to start,
-//! exits or falls behind is bypassed, and each thread shows a warning on its next prompt.
+//! exits, stalls or falls behind is bypassed, and each thread shows a warning on its next prompt.
 
 mod port;
 mod router;
@@ -21,7 +21,7 @@ use futures::{
     io::BufReader, stream::BoxStream,
 };
 use gpui::{AsyncApp, BackgroundExecutor, Task};
-use router::{Level, Output, Router};
+use router::{Level, Output, Port, Router};
 use serde::Deserialize;
 use serde_json::Value;
 use settings::{RegisterSetting, Settings};
@@ -36,14 +36,16 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use task::{Shell, ShellBuilder};
 use util::process::Child;
 
 /// How long an instance may take to connect to its agent port.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Data waiting to be written to an instance beyond which it counts as stalled.
+/// How long an intercepting instance may hold a request without emitting anything, by default.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Data waiting to be written to an instance beyond which it counts as fallen behind.
 const MAX_QUEUED_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Debug, Default, RegisterSetting)]
@@ -56,6 +58,7 @@ pub struct AcpExtensionSettings {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub enabled: bool,
+    pub stall_timeout: Duration,
 }
 
 impl Settings for AcpExtensionsSettings {
@@ -72,6 +75,10 @@ impl Settings for AcpExtensionsSettings {
                     args: entry.args,
                     env: entry.env,
                     enabled: entry.enabled.unwrap_or(true),
+                    // Zero would bypass an extension as soon as it holds a request.
+                    stall_timeout: entry
+                        .stall_timeout
+                        .map_or(STALL_TIMEOUT, |seconds| Duration::from_secs(seconds.max(1))),
                 })
                 .collect(),
         )
@@ -92,11 +99,8 @@ fn read_manifest(path: &Path) -> Result<(String, Level)> {
         .with_context(|| format!("invalid manifest {}", path.display()))?;
     let level = match manifest.level.as_str() {
         "read" => Level::Read,
-        "intercept" | "act" => anyhow::bail!(
-            "{}: level {} is not supported yet",
-            manifest.id,
-            manifest.level
-        ),
+        "intercept" => Level::Intercept,
+        "act" => anyhow::bail!("{}: level act is not supported yet", manifest.id),
         other => anyhow::bail!("{}: unknown level {other}", manifest.id),
     };
     Ok((manifest.id, level))
@@ -105,7 +109,7 @@ fn read_manifest(path: &Path) -> Result<(String, Level)> {
 pub(super) type Lines = BoxStream<'static, io::Result<String>>;
 pub(super) type LineSink = Pin<Box<dyn Sink<String, Error = io::Error> + Send>>;
 
-/// Extensions a session was not yet told are bypassed, reported on its next prompt.
+/// Bypassed extensions a session was not yet told about, reported on its next prompt.
 pub(super) struct Bypassed {
     session_id: String,
     extensions: Vec<String>,
@@ -226,6 +230,7 @@ struct Pending {
     stdout: Lines,
     endpoint: port::Endpoint,
     queued: Arc<AtomicUsize>,
+    stall_timeout: Duration,
 }
 
 fn launch(
@@ -297,10 +302,10 @@ fn launch(
         stdout: BufReader::new(stdout).lines().boxed(),
         endpoint,
         queued,
+        stall_timeout: entry.stall_timeout,
     })
 }
 
-/// A running instance.
 struct Instance {
     id: String,
     level: Level,
@@ -310,6 +315,7 @@ struct Instance {
     writers: [Option<mpsc::UnboundedSender<String>>; 2],
     /// Bytes sent to the writers and not written yet.
     queued: Arc<AtomicUsize>,
+    stall_timeout: Duration,
 }
 
 /// Waits for every instance to connect to its agent port, before the first message.
@@ -331,6 +337,7 @@ async fn connect_all(
                     child: Some(pending.child),
                     writers: [Some(pending.stdin), Some(connection.writer)],
                     queued: pending.queued,
+                    stall_timeout: pending.stall_timeout,
                 },
                 pending.stdout,
                 connection.lines,
@@ -352,6 +359,12 @@ async fn connect_all(
     (instances, not_connected)
 }
 
+enum Event {
+    /// A line from an instance's port, or `None` once the port is closed.
+    Instance(usize, Port, Option<String>),
+    Tick,
+}
+
 /// The agent's and the client's ends of a connection, as the router sees them.
 struct Edges {
     agent_lines: Lines,
@@ -371,8 +384,9 @@ struct Connection {
 }
 
 impl Connection {
-    fn dispatch(&mut self, outputs: Vec<Output>) {
-        for output in outputs {
+    fn dispatch(&mut self, outputs: Vec<Output>, now: Instant) {
+        let mut queue = std::collections::VecDeque::from(outputs);
+        while let Some(output) = queue.pop_front() {
             match output {
                 Output::ToClient(line) => {
                     self.to_client.unbounded_send(Ok(line)).ok();
@@ -390,7 +404,7 @@ impl Connection {
                         continue;
                     };
                     if instance.queued.fetch_add(line.len(), Ordering::Relaxed) > MAX_QUEUED_BYTES {
-                        self.fail(index, "fell behind");
+                        queue.extend(self.fail(index, "fell behind", now));
                         continue;
                     }
                     writer.unbounded_send(line).ok();
@@ -411,18 +425,19 @@ impl Connection {
         }
     }
 
-    /// Bypasses an instance, stops writing to it and kills it.
-    fn fail(&mut self, index: usize, reason: &str) {
+    /// Bypasses an instance, stops writing to it and kills it. Returns what the router emits
+    /// in its place: errors for the requests it held.
+    fn fail(&mut self, index: usize, reason: &str, now: Instant) -> Vec<Output> {
         if !self.router.is_alive(index) {
-            return;
+            return Vec::new();
         }
         let Some(instance) = self.instances.get_mut(index) else {
-            return;
+            return Vec::new();
         };
         log::warn!("ACP extension {} bypassed: {reason}", instance.id);
         instance.writers = [None, None];
         instance.child = None;
-        self.router.fail(index);
+        self.router.fail(index, now)
     }
 }
 
@@ -442,22 +457,30 @@ async fn run(
     } = edges;
 
     // Each port yields its lines, then `None` once closed. The output of `read` instances is
-    // discarded, but still read so that they never block on a full pipe.
+    // discarded by the router, but still read so that they never block on a full pipe.
     let mut events = futures::stream::SelectAll::new();
     let mut running = Vec::new();
     for (index, (instance, stdout, agent_port)) in instances.into_iter().enumerate() {
-        for lines in [stdout, agent_port] {
-            let closed = futures::stream::once(futures::future::ready((index, None)));
+        for (port, lines) in [(Port::Client, stdout), (Port::Agent, agent_port)] {
+            let closed =
+                futures::stream::once(futures::future::ready(Event::Instance(index, port, None)));
             events.push(
                 lines
                     .take_while(|line| futures::future::ready(line.is_ok()))
-                    .map(move |line| (index, line.ok()))
+                    .map(move |line| Event::Instance(index, port, line.ok()))
                     .chain(closed)
                     .boxed(),
             );
         }
         running.push(instance);
     }
+    events.push(
+        futures::stream::unfold(executor.clone(), |executor| async move {
+            executor.timer(Duration::from_secs(1)).await;
+            Some((Event::Tick, executor))
+        })
+        .boxed(),
+    );
 
     // Writes to the agent run on their own, so that a slow agent never blocks the routing.
     let (to_agent, mut agent_rx) = mpsc::unbounded::<String>();
@@ -474,7 +497,7 @@ async fn run(
     let mut router = Router::new(
         running
             .iter()
-            .map(|instance| (instance.id.clone(), instance.level))
+            .map(|instance| (instance.id.clone(), instance.level, instance.stall_timeout))
             .collect(),
     );
     for id in not_started {
@@ -489,9 +512,10 @@ async fn run(
     };
     let mut agent_lines = agent_lines.fuse();
     loop {
+        let now = executor.now();
         let outputs = futures::select_biased! {
             line = agent_lines.next() => match line {
-                Some(Ok(line)) => connection.router.from_agent(line),
+                Some(Ok(line)) => connection.router.from_agent(line, now),
                 Some(Err(error)) => {
                     connection.to_client.unbounded_send(Err(error)).ok();
                     continue;
@@ -499,21 +523,28 @@ async fn run(
                 None => break,
             },
             line = client_lines.next() => match line {
-                Some(line) => connection.router.from_client(line),
+                Some(line) => connection.router.from_client(line, now),
                 None => {
                     connection.to_agent = None;
                     continue;
                 }
             },
             event = events.next() => match event {
-                Some((index, None)) => {
-                    connection.fail(index, "exited");
-                    continue;
+                Some(Event::Instance(index, port, Some(line))) => {
+                    connection.router.from_instance(index, port, line, now)
                 }
-                Some((_, Some(_))) | None => continue,
+                Some(Event::Instance(index, _, None)) => connection.fail(index, "exited", now),
+                Some(Event::Tick) => {
+                    let mut outputs = Vec::new();
+                    for index in connection.router.stalled(now) {
+                        outputs.extend(connection.fail(index, "stalled", now));
+                    }
+                    outputs
+                }
+                None => continue,
             },
         };
-        connection.dispatch(outputs);
+        connection.dispatch(outputs, now);
     }
 }
 
@@ -521,10 +552,14 @@ async fn run(
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn request(id: u64) -> String {
         json!({ "jsonrpc": "2.0", "id": id, "method": "session/new", "params": {} }).to_string()
+    }
+
+    fn response(id: u64) -> String {
+        json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string()
     }
 
     fn prompt(id: u64) -> String {
@@ -545,17 +580,18 @@ mod tests {
         agent_out: mpsc::UnboundedSender<io::Result<String>>,
     }
 
-    fn fake_instance(queued: usize) -> ((Instance, Lines, Lines), FakeInstance) {
+    fn fake_instance(level: Level, queued: usize) -> ((Instance, Lines, Lines), FakeInstance) {
         let (client_writer, client_in) = mpsc::unbounded();
         let (agent_writer, agent_in) = mpsc::unbounded();
         let (client_out, client_lines) = mpsc::unbounded();
         let (agent_out, agent_lines) = mpsc::unbounded();
         let instance = Instance {
             id: "test".into(),
-            level: Level::Read,
+            level,
             child: None,
             writers: [Some(client_writer), Some(agent_writer)],
             queued: Arc::new(AtomicUsize::new(queued)),
+            stall_timeout: STALL_TIMEOUT,
         };
         (
             (instance, client_lines.boxed(), agent_lines.boxed()),
@@ -609,7 +645,7 @@ mod tests {
 
     #[gpui::test]
     async fn a_tap_sees_both_directions_and_is_bypassed_when_it_exits(cx: &mut TestAppContext) {
-        let (instance, mut fake) = fake_instance(0);
+        let (instance, mut fake) = fake_instance(Level::Read, 0);
         let mut edges = connect(vec![instance], Vec::new(), cx);
 
         edges.client.unbounded_send(request(1)).unwrap();
@@ -639,8 +675,56 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn an_interceptor_relays_the_flow_and_its_held_requests_are_answered_when_it_exits(
+        cx: &mut TestAppContext,
+    ) {
+        let (instance, mut fake) = fake_instance(Level::Intercept, 0);
+        let mut edges = connect(vec![instance], Vec::new(), cx);
+
+        edges.client.unbounded_send(request(1)).unwrap();
+        assert_eq!(fake.client_in.next().await, Some(request(1)));
+        fake.agent_out.unbounded_send(Ok(request(1))).unwrap();
+        assert_eq!(edges.agent_in.next().await, Some(request(1)));
+        edges.agent.unbounded_send(Ok(response(1))).unwrap();
+        assert_eq!(fake.agent_in.next().await, Some(response(1)));
+        fake.client_out.unbounded_send(Ok(response(1))).unwrap();
+        assert_eq!(
+            edges.from_router.next().await.unwrap().unwrap(),
+            response(1)
+        );
+
+        // The instance exits while it holds request 2: the client still gets an answer.
+        edges.client.unbounded_send(request(2)).unwrap();
+        assert_eq!(fake.client_in.next().await, Some(request(2)));
+        drop(fake.client_out);
+        drop(fake.agent_out);
+        let answer = edges.from_router.next().await.unwrap().unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["id"], 2);
+        assert!(answer.get("error").is_some());
+
+        // From then on, the flow goes straight to the agent.
+        edges.client.unbounded_send(request(3)).unwrap();
+        assert_eq!(edges.agent_in.next().await, Some(request(3)));
+    }
+
+    #[gpui::test]
+    async fn an_interceptor_that_holds_a_request_too_long_is_bypassed(cx: &mut TestAppContext) {
+        let (instance, mut fake) = fake_instance(Level::Intercept, 0);
+        let mut edges = connect(vec![instance], Vec::new(), cx);
+
+        edges.client.unbounded_send(request(1)).unwrap();
+        assert_eq!(fake.client_in.next().await, Some(request(1)));
+        cx.executor().advance_clock(STALL_TIMEOUT * 2);
+        let answer = edges.from_router.next().await.unwrap().unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["id"], 1);
+        assert!(answer.get("error").is_some());
+    }
+
+    #[gpui::test]
     async fn an_instance_that_falls_behind_is_bypassed(cx: &mut TestAppContext) {
-        let (instance, mut fake) = fake_instance(MAX_QUEUED_BYTES + 1);
+        let (instance, mut fake) = fake_instance(Level::Read, MAX_QUEUED_BYTES + 1);
         let mut edges = connect(vec![instance], Vec::new(), cx);
 
         edges.client.unbounded_send(request(1)).unwrap();
