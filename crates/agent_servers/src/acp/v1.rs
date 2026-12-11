@@ -593,9 +593,11 @@ impl AcpConnection {
             outgoing,
             stderr,
             debug_log,
+            bypassed_extensions,
         } = transport::spawn_stdio(&project, command, cx)?;
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
+        super::extensions::warn_threads(bypassed_extensions, sessions.clone(), cx).detach();
 
         let (release_channel, version): (Option<&str>, String) = cx.update(|cx| {
             (

@@ -1,9 +1,10 @@
 use super::debug_log::{AcpDebugLog, AcpDebugMessageDirection};
+use super::extensions;
 use super::runtime::ProcessStatus;
 use anyhow::{Context as _, Result, anyhow};
 use futures::{
-    AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, Sink, StreamExt as _,
-    future::BoxFuture, io::BufReader, stream::BoxStream,
+    AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, Sink, SinkExt as _, StreamExt as _,
+    channel::mpsc, future::BoxFuture, io::BufReader, stream::BoxStream,
 };
 use gpui::{AsyncApp, Entity};
 use project::{
@@ -47,6 +48,8 @@ pub(super) struct StdioProcess {
     // The connection owns when this starts and when it is cancelled.
     pub stderr: BoxFuture<'static, Result<()>>,
     pub debug_log: AcpDebugLog,
+    /// Bypassed ACP extensions, to warn the sessions' threads about.
+    pub bypassed_extensions: mpsc::UnboundedReceiver<extensions::Bypassed>,
 }
 
 pub(super) fn spawn_stdio(
@@ -111,8 +114,28 @@ pub(super) fn spawn_stdio(
     log::trace!("Spawned (pid: {})", child.id());
 
     let debug_log = AcpDebugLog::default();
-    let incoming = BufReader::new(stdout)
-        .lines()
+    let incoming = BufReader::new(stdout).lines().boxed();
+    let outgoing: extensions::LineSink = Box::pin(futures::sink::unfold(
+        (Box::pin(stdin), command_input),
+        async move |(mut writer, mut command_input), line: String| {
+            if let Some(input) = command_input.take() {
+                writer.write_all(&input).await?;
+            }
+            let mut bytes = line.into_bytes();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await?;
+            Ok::<_, io::Error>((writer, command_input))
+        },
+    ));
+
+    // The debug log records what the client sends and receives, on the client side of the extensions.
+    let local_root = root_dir.filter(|_| project.read_with(cx, |project, _cx| project.is_local()));
+    let extensions::Wrapped {
+        incoming,
+        outgoing,
+        bypassed: bypassed_extensions,
+    } = extensions::wrap(incoming, outgoing, local_root, debug_log.clone(), cx);
+    let incoming = incoming
         .inspect({
             let debug_log = debug_log.clone();
             move |result| match result {
@@ -123,20 +146,13 @@ pub(super) fn spawn_stdio(
             }
         })
         .boxed();
-
-    let outgoing = Box::pin(futures::sink::unfold(
-        (Box::pin(stdin), debug_log.clone(), command_input),
-        async move |(mut writer, debug_log, mut command_input), line: String| {
-            if let Some(input) = command_input.take() {
-                writer.write_all(&input).await?;
-            }
+    let outgoing = Box::pin(outgoing.with({
+        let debug_log = debug_log.clone();
+        move |line: String| {
             debug_log.record_line(AcpDebugMessageDirection::Outgoing, &line);
-            let mut bytes = line.into_bytes();
-            bytes.push(b'\n');
-            writer.write_all(&bytes).await?;
-            Ok::<_, io::Error>((writer, debug_log, command_input))
-        },
-    ));
+            futures::future::ready(Ok::<_, io::Error>(line))
+        }
+    }));
 
     let stderr = {
         let debug_log = debug_log.clone();
@@ -162,6 +178,7 @@ pub(super) fn spawn_stdio(
         outgoing,
         stderr,
         debug_log,
+        bypassed_extensions,
     })
 }
 
@@ -243,6 +260,7 @@ mod tests {
                 mut outgoing,
                 stderr,
                 debug_log,
+                ..
             } = spawn_stdio(&project, command.clone(), &cx.to_async())
                 .expect("spawn fresh transport");
             let stderr_task = cx.background_executor.spawn(stderr);

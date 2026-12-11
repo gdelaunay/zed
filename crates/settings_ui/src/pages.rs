@@ -1,3 +1,4 @@
+mod acp_extensions_page;
 mod audio_input_output_setup;
 mod audio_test_window;
 mod edit_prediction_provider_setup;
@@ -10,6 +11,7 @@ mod skill_creator;
 mod skills_setup;
 mod tool_permissions_setup;
 
+pub(crate) use acp_extensions_page::{render_acp_extensions_page, render_add_acp_extension_button};
 pub(crate) use audio_input_output_setup::{
     render_input_audio_device_dropdown, render_output_audio_device_dropdown,
 };

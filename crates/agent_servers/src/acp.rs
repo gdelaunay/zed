@@ -1,5 +1,6 @@
 mod auth_status;
 mod debug_log;
+mod extensions;
 mod runtime;
 mod session_updates;
 mod terminal_updates;

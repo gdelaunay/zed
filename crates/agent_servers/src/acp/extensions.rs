@@ -1,0 +1,662 @@
+//! ACP extensions: programs placed in front of every external agent, which observe (`read`) its
+//! ACP flow, using ACP only. Declared in the `acp_extensions` user setting; listing an extension
+//! there is the user's consent to its declared level.
+//!
+//! For each connection, every enabled extension gets its own instance. Its client port is its
+//! standard I/O; its agent port is a local endpoint whose path it reads in
+//! `ACP_EXTENSION_AGENT_PORT`. The flow never depends on an extension: one that fails to start,
+//! exits or falls behind is bypassed, and each thread shows a warning on its next prompt.
+
+mod port;
+mod router;
+
+use super::AcpSession;
+use super::debug_log::{AcpDebugLog, AcpDebugMessageDirection};
+use super::transport::OwnedChild;
+use agent_client_protocol::v2::schema as acp_v2;
+use anyhow::{Context as _, Result};
+use collections::HashMap;
+use futures::{
+    AsyncBufReadExt as _, AsyncWriteExt as _, Sink, SinkExt as _, StreamExt as _, channel::mpsc,
+    io::BufReader, stream::BoxStream,
+};
+use gpui::{AsyncApp, BackgroundExecutor, Task};
+use router::{Level, Output, Router};
+use serde::Deserialize;
+use serde_json::Value;
+use settings::{RegisterSetting, Settings};
+use std::{
+    cell::RefCell,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Stdio,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use task::{Shell, ShellBuilder};
+use util::process::Child;
+
+/// How long an instance may take to connect to its agent port.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Data waiting to be written to an instance beyond which it counts as stalled.
+const MAX_QUEUED_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Debug, Default, RegisterSetting)]
+pub struct AcpExtensionsSettings(pub Vec<AcpExtensionSettings>);
+
+#[derive(Clone, Debug)]
+pub struct AcpExtensionSettings {
+    pub manifest: PathBuf,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub enabled: bool,
+}
+
+impl Settings for AcpExtensionsSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self(
+            content
+                .acp_extensions
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| AcpExtensionSettings {
+                    manifest: entry.manifest,
+                    command: entry.command,
+                    args: entry.args,
+                    env: entry.env,
+                    enabled: entry.enabled.unwrap_or(true),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// What an extension declares before it runs.
+#[derive(Deserialize)]
+struct Manifest {
+    id: String,
+    level: String,
+}
+
+fn read_manifest(path: &Path) -> Result<(String, Level)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read manifest {}", path.display()))?;
+    let manifest: Manifest = serde_json::from_str(&text)
+        .with_context(|| format!("invalid manifest {}", path.display()))?;
+    let level = match manifest.level.as_str() {
+        "read" => Level::Read,
+        "intercept" | "act" => anyhow::bail!(
+            "{}: level {} is not supported yet",
+            manifest.id,
+            manifest.level
+        ),
+        other => anyhow::bail!("{}: unknown level {other}", manifest.id),
+    };
+    Ok((manifest.id, level))
+}
+
+pub(super) type Lines = BoxStream<'static, io::Result<String>>;
+pub(super) type LineSink = Pin<Box<dyn Sink<String, Error = io::Error> + Send>>;
+
+/// Extensions a session was not yet told are bypassed, reported on its next prompt.
+pub(super) struct Bypassed {
+    session_id: String,
+    extensions: Vec<String>,
+}
+
+/// The client's side of a connection, after the extensions.
+pub(super) struct Wrapped {
+    pub incoming: Lines,
+    pub outgoing: LineSink,
+    pub bypassed: mpsc::UnboundedReceiver<Bypassed>,
+}
+
+/// Puts the enabled extensions between the client and the agent's line streams. The streams
+/// returned are the agent's own when no extension is enabled.
+pub(super) fn wrap(
+    incoming: Lines,
+    outgoing: LineSink,
+    cwd: Option<PathBuf>,
+    debug_log: AcpDebugLog,
+    cx: &AsyncApp,
+) -> Wrapped {
+    let (bypassed_tx, bypassed) = mpsc::unbounded();
+    let (entries, runtime): (Vec<_>, _) = cx.update(|cx| {
+        let entries = AcpExtensionsSettings::get_global(cx)
+            .0
+            .iter()
+            .filter(|entry| entry.enabled)
+            .cloned()
+            .collect();
+        (entries, port::Runtime::new(cx))
+    });
+    if entries.is_empty() {
+        return Wrapped {
+            incoming,
+            outgoing,
+            bypassed,
+        };
+    }
+    let executor = cx.background_executor().clone();
+    let (client_tx, client_rx) = mpsc::unbounded::<String>();
+    let (to_client, from_router) = mpsc::unbounded::<io::Result<String>>();
+    // Launching reads manifests and creates endpoints: file system work, kept off the foreground.
+    executor
+        .spawn({
+            let executor = executor.clone();
+            async move {
+                let mut pending = Vec::new();
+                let mut not_started = Vec::new();
+                for entry in &entries {
+                    match launch(entry, cwd.as_ref(), &debug_log, &runtime, &executor) {
+                        Ok(instance) => pending.push(instance),
+                        Err(error) => {
+                            log::warn!("ACP extension not started: {error:#}");
+                            not_started.push(name(entry));
+                        }
+                    }
+                }
+                let (instances, not_connected) = connect_all(pending, &executor).await;
+                not_started.extend(not_connected);
+                let edges = Edges {
+                    agent_lines: incoming,
+                    agent_sink: outgoing,
+                    client_lines: client_rx,
+                    to_client,
+                    bypassed: bypassed_tx,
+                };
+                run(instances, not_started, edges, executor).await;
+            }
+        })
+        .detach();
+    let outgoing = client_tx.sink_map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
+    Wrapped {
+        incoming: from_router.boxed(),
+        outgoing: Box::pin(outgoing),
+        bypassed,
+    }
+}
+
+/// How the user knows an extension: its id, or its manifest path when unreadable.
+fn name(entry: &AcpExtensionSettings) -> String {
+    read_manifest(&entry.manifest)
+        .map_or_else(|_| entry.manifest.display().to_string(), |(id, _)| id)
+}
+
+/// Shows a warning in a session's thread when extensions are bypassed, until the connection ends.
+pub(super) fn warn_threads(
+    mut bypassed: mpsc::UnboundedReceiver<Bypassed>,
+    sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+    cx: &AsyncApp,
+) -> Task<()> {
+    cx.spawn(async move |cx| {
+        while let Some(event) = bypassed.next().await {
+            let thread = sessions
+                .borrow()
+                .get(&acp_v2::SessionId::new(event.session_id))
+                .map(|session| session.thread.clone());
+            let Some(thread) = thread else {
+                continue;
+            };
+            let notice = acp_v2::Notice::new(
+                acp_v2::NoticeSeverity::Warning,
+                format!("ACP extension not running: {}", event.extensions.join(", ")),
+            )
+            .description("It failed or stopped responding. The conversation goes on without it.");
+            thread
+                .update(cx, |thread, cx| thread.push_notice(notice, cx))
+                .ok();
+        }
+    })
+}
+
+/// An instance started, waiting for it to connect to its agent port.
+struct Pending {
+    id: String,
+    level: Level,
+    child: OwnedChild,
+    stdin: mpsc::UnboundedSender<String>,
+    stdout: Lines,
+    endpoint: port::Endpoint,
+    queued: Arc<AtomicUsize>,
+}
+
+fn launch(
+    entry: &AcpExtensionSettings,
+    cwd: Option<&PathBuf>,
+    debug_log: &AcpDebugLog,
+    runtime: &port::Runtime,
+    executor: &BackgroundExecutor,
+) -> Result<Pending> {
+    let (id, level) = read_manifest(&entry.manifest)?;
+    let endpoint = port::Endpoint::new(runtime)?;
+    let builder = ShellBuilder::new(&Shell::System, cfg!(windows))
+        .non_interactive()
+        .literal_args();
+    let mut command =
+        builder.build_std_command(Some(entry.command.display().to_string()), &entry.args);
+    command.envs(&entry.env);
+    command.env("ACP_EXTENSION_AGENT_PORT", endpoint.path());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let mut child = Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())
+        .with_context(|| format!("{id}: cannot start {}", entry.command.display()))?;
+    let stdin = child.stdin.take().context("no stdin")?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let stderr = child.stderr.take().context("no stderr")?;
+
+    // Diagnostics go to the log and the ACP debug log, like an agent's.
+    executor
+        .spawn({
+            let id = id.clone();
+            let debug_log = debug_log.clone();
+            async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Some(Ok(line)) = lines.next().await {
+                    log::warn!("ACP extension {id}: {line}");
+                    debug_log
+                        .record_line(AcpDebugMessageDirection::Stderr, &format!("[{id}] {line}"));
+                }
+            }
+        })
+        .detach();
+
+    let queued = Arc::new(AtomicUsize::new(0));
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded::<String>();
+    executor
+        .spawn({
+            let queued = queued.clone();
+            async move {
+                let mut stdin = stdin;
+                while let Some(line) = stdin_rx.next().await {
+                    let bytes = format!("{line}\n");
+                    let written = stdin.write_all(bytes.as_bytes()).await;
+                    queued.fetch_sub(line.len(), Ordering::Relaxed);
+                    if written.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
+    log::info!("ACP extension {id} ({}) started", level.name());
+    Ok(Pending {
+        id,
+        level,
+        child: OwnedChild(child),
+        stdin: stdin_tx,
+        stdout: BufReader::new(stdout).lines().boxed(),
+        endpoint,
+        queued,
+    })
+}
+
+/// A running instance.
+struct Instance {
+    id: String,
+    level: Level,
+    /// Killed when the instance is bypassed, or with the connection.
+    child: Option<OwnedChild>,
+    /// Writers to the client port and the agent port.
+    writers: [Option<mpsc::UnboundedSender<String>>; 2],
+    /// Bytes sent to the writers and not written yet.
+    queued: Arc<AtomicUsize>,
+}
+
+/// Waits for every instance to connect to its agent port, before the first message.
+/// Instances that do not connect in time are left out, and their ids returned.
+async fn connect_all(
+    pending: Vec<Pending>,
+    executor: &BackgroundExecutor,
+) -> (Vec<(Instance, Lines, Lines)>, Vec<String>) {
+    let connections = pending.into_iter().map(|pending| async move {
+        let connection = pending
+            .endpoint
+            .accept(CONNECT_TIMEOUT, pending.queued.clone(), executor)
+            .await;
+        match connection {
+            Ok(connection) => Ok((
+                Instance {
+                    id: pending.id,
+                    level: pending.level,
+                    child: Some(pending.child),
+                    writers: [Some(pending.stdin), Some(connection.writer)],
+                    queued: pending.queued,
+                },
+                pending.stdout,
+                connection.lines,
+            )),
+            Err(error) => {
+                log::warn!("ACP extension {} not started: {error:#}", pending.id);
+                Err(pending.id)
+            }
+        }
+    });
+    let mut instances = Vec::new();
+    let mut not_connected = Vec::new();
+    for connection in futures::future::join_all(connections).await {
+        match connection {
+            Ok(instance) => instances.push(instance),
+            Err(id) => not_connected.push(id),
+        }
+    }
+    (instances, not_connected)
+}
+
+/// The agent's and the client's ends of a connection, as the router sees them.
+struct Edges {
+    agent_lines: Lines,
+    agent_sink: LineSink,
+    client_lines: mpsc::UnboundedReceiver<String>,
+    to_client: mpsc::UnboundedSender<io::Result<String>>,
+    bypassed: mpsc::UnboundedSender<Bypassed>,
+}
+
+struct Connection {
+    router: Router,
+    instances: Vec<Instance>,
+    to_client: mpsc::UnboundedSender<io::Result<String>>,
+    /// `None` once the client is done: the agent's input is then closed.
+    to_agent: Option<mpsc::UnboundedSender<String>>,
+    bypassed: mpsc::UnboundedSender<Bypassed>,
+}
+
+impl Connection {
+    fn dispatch(&mut self, outputs: Vec<Output>) {
+        for output in outputs {
+            match output {
+                Output::ToClient(line) => {
+                    self.to_client.unbounded_send(Ok(line)).ok();
+                }
+                Output::ToAgent(line) => {
+                    if let Some(to_agent) = &self.to_agent {
+                        to_agent.unbounded_send(line).ok();
+                    }
+                }
+                Output::ToInstance { index, port, line } => {
+                    let Some(instance) = self.instances.get(index) else {
+                        continue;
+                    };
+                    let Some(writer) = &instance.writers[port as usize] else {
+                        continue;
+                    };
+                    if instance.queued.fetch_add(line.len(), Ordering::Relaxed) > MAX_QUEUED_BYTES {
+                        self.fail(index, "fell behind");
+                        continue;
+                    }
+                    writer.unbounded_send(line).ok();
+                }
+                Output::Bypassed {
+                    session_id,
+                    extensions,
+                } => {
+                    if let Value::String(session_id) = session_id {
+                        let event = Bypassed {
+                            session_id,
+                            extensions,
+                        };
+                        self.bypassed.unbounded_send(event).ok();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bypasses an instance, stops writing to it and kills it.
+    fn fail(&mut self, index: usize, reason: &str) {
+        if !self.router.is_alive(index) {
+            return;
+        }
+        let Some(instance) = self.instances.get_mut(index) else {
+            return;
+        };
+        log::warn!("ACP extension {} bypassed: {reason}", instance.id);
+        instance.writers = [None, None];
+        instance.child = None;
+        self.router.fail(index);
+    }
+}
+
+/// Routes the flow until the agent's output ends.
+async fn run(
+    instances: Vec<(Instance, Lines, Lines)>,
+    not_started: Vec<String>,
+    edges: Edges,
+    executor: BackgroundExecutor,
+) {
+    let Edges {
+        agent_lines,
+        mut agent_sink,
+        mut client_lines,
+        to_client,
+        bypassed,
+    } = edges;
+
+    // Each port yields its lines, then `None` once closed. The output of `read` instances is
+    // discarded, but still read so that they never block on a full pipe.
+    let mut events = futures::stream::SelectAll::new();
+    let mut running = Vec::new();
+    for (index, (instance, stdout, agent_port)) in instances.into_iter().enumerate() {
+        for lines in [stdout, agent_port] {
+            let closed = futures::stream::once(futures::future::ready((index, None)));
+            events.push(
+                lines
+                    .take_while(|line| futures::future::ready(line.is_ok()))
+                    .map(move |line| (index, line.ok()))
+                    .chain(closed)
+                    .boxed(),
+            );
+        }
+        running.push(instance);
+    }
+
+    // Writes to the agent run on their own, so that a slow agent never blocks the routing.
+    let (to_agent, mut agent_rx) = mpsc::unbounded::<String>();
+    executor
+        .spawn(async move {
+            while let Some(line) = agent_rx.next().await {
+                if agent_sink.send(line).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+    let mut router = Router::new(
+        running
+            .iter()
+            .map(|instance| (instance.id.clone(), instance.level))
+            .collect(),
+    );
+    for id in not_started {
+        router.not_started(id);
+    }
+    let mut connection = Connection {
+        router,
+        instances: running,
+        to_client,
+        to_agent: Some(to_agent),
+        bypassed,
+    };
+    let mut agent_lines = agent_lines.fuse();
+    loop {
+        let outputs = futures::select_biased! {
+            line = agent_lines.next() => match line {
+                Some(Ok(line)) => connection.router.from_agent(line),
+                Some(Err(error)) => {
+                    connection.to_client.unbounded_send(Err(error)).ok();
+                    continue;
+                }
+                None => break,
+            },
+            line = client_lines.next() => match line {
+                Some(line) => connection.router.from_client(line),
+                None => {
+                    connection.to_agent = None;
+                    continue;
+                }
+            },
+            event = events.next() => match event {
+                Some((index, None)) => {
+                    connection.fail(index, "exited");
+                    continue;
+                }
+                Some((_, Some(_))) | None => continue,
+            },
+        };
+        connection.dispatch(outputs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use serde_json::json;
+
+    fn request(id: u64) -> String {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "session/new", "params": {} }).to_string()
+    }
+
+    fn prompt(id: u64) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": { "sessionId": "s", "prompt": [] },
+        })
+        .to_string()
+    }
+
+    /// The far side of an instance's two ports.
+    struct FakeInstance {
+        client_in: mpsc::UnboundedReceiver<String>,
+        agent_in: mpsc::UnboundedReceiver<String>,
+        client_out: mpsc::UnboundedSender<io::Result<String>>,
+        agent_out: mpsc::UnboundedSender<io::Result<String>>,
+    }
+
+    fn fake_instance(queued: usize) -> ((Instance, Lines, Lines), FakeInstance) {
+        let (client_writer, client_in) = mpsc::unbounded();
+        let (agent_writer, agent_in) = mpsc::unbounded();
+        let (client_out, client_lines) = mpsc::unbounded();
+        let (agent_out, agent_lines) = mpsc::unbounded();
+        let instance = Instance {
+            id: "test".into(),
+            level: Level::Read,
+            child: None,
+            writers: [Some(client_writer), Some(agent_writer)],
+            queued: Arc::new(AtomicUsize::new(queued)),
+        };
+        (
+            (instance, client_lines.boxed(), agent_lines.boxed()),
+            FakeInstance {
+                client_in,
+                agent_in,
+                client_out,
+                agent_out,
+            },
+        )
+    }
+
+    /// The client's and the agent's ends of a connection routed through `instances`.
+    struct TestEdges {
+        client: mpsc::UnboundedSender<String>,
+        from_router: mpsc::UnboundedReceiver<io::Result<String>>,
+        agent: mpsc::UnboundedSender<io::Result<String>>,
+        agent_in: mpsc::UnboundedReceiver<String>,
+        bypassed: mpsc::UnboundedReceiver<Bypassed>,
+        _routing: Task<()>,
+    }
+
+    fn connect(
+        instances: Vec<(Instance, Lines, Lines)>,
+        not_started: Vec<String>,
+        cx: &TestAppContext,
+    ) -> TestEdges {
+        let executor = cx.executor();
+        let (agent, agent_lines) = mpsc::unbounded();
+        let (agent_sink, agent_in) = mpsc::unbounded::<String>();
+        let agent_sink = agent_sink.sink_map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
+        let (client, client_lines) = mpsc::unbounded();
+        let (to_client, from_router) = mpsc::unbounded();
+        let (bypassed_tx, bypassed) = mpsc::unbounded();
+        let edges = Edges {
+            agent_lines: agent_lines.boxed(),
+            agent_sink: Box::pin(agent_sink),
+            client_lines,
+            to_client,
+            bypassed: bypassed_tx,
+        };
+        TestEdges {
+            client,
+            from_router,
+            agent,
+            agent_in,
+            bypassed,
+            _routing: executor.spawn(run(instances, not_started, edges, executor.clone())),
+        }
+    }
+
+    #[gpui::test]
+    async fn a_tap_sees_both_directions_and_is_bypassed_when_it_exits(cx: &mut TestAppContext) {
+        let (instance, mut fake) = fake_instance(0);
+        let mut edges = connect(vec![instance], Vec::new(), cx);
+
+        edges.client.unbounded_send(request(1)).unwrap();
+        assert_eq!(edges.agent_in.next().await, Some(request(1)));
+        assert_eq!(fake.client_in.next().await, Some(request(1)));
+        edges.agent.unbounded_send(Ok("reply".into())).unwrap();
+        assert_eq!(
+            edges.from_router.next().await.unwrap().unwrap(),
+            "reply".to_string()
+        );
+        assert_eq!(fake.agent_in.next().await, Some("reply".into()));
+
+        // What the tap writes is discarded.
+        fake.agent_out.unbounded_send(Ok(request(9))).unwrap();
+        cx.run_until_parked();
+        assert!(edges.agent_in.try_recv().is_err());
+
+        drop(fake.client_out);
+        drop(fake.agent_out);
+        cx.run_until_parked();
+        edges.client.unbounded_send(prompt(2)).unwrap();
+        assert_eq!(edges.agent_in.next().await, Some(prompt(2)));
+        let bypassed = edges.bypassed.next().await.unwrap();
+        assert_eq!(bypassed.session_id, "s");
+        assert_eq!(bypassed.extensions, vec!["test".to_string()]);
+        assert_eq!(fake.client_in.next().await, None);
+    }
+
+    #[gpui::test]
+    async fn an_instance_that_falls_behind_is_bypassed(cx: &mut TestAppContext) {
+        let (instance, mut fake) = fake_instance(MAX_QUEUED_BYTES + 1);
+        let mut edges = connect(vec![instance], Vec::new(), cx);
+
+        edges.client.unbounded_send(request(1)).unwrap();
+        assert_eq!(edges.agent_in.next().await, Some(request(1)));
+        cx.run_until_parked();
+        // Bypassing drops the writers: the instance receives nothing more.
+        assert_eq!(fake.client_in.next().await, None);
+    }
+
+    #[gpui::test]
+    async fn extensions_that_never_started_are_reported(cx: &mut TestAppContext) {
+        let mut edges = connect(Vec::new(), vec!["missing".into()], cx);
+
+        edges.client.unbounded_send(prompt(1)).unwrap();
+        assert_eq!(edges.agent_in.next().await, Some(prompt(1)));
+        let bypassed = edges.bypassed.next().await.unwrap();
+        assert_eq!(bypassed.extensions, vec!["missing".to_string()]);
+    }
+}

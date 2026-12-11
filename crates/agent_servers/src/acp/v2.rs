@@ -243,6 +243,7 @@ impl AcpV2Connection {
             outgoing,
             stderr,
             debug_log,
+            bypassed_extensions,
         } = transport::spawn_stdio(&project, command, cx)?;
         let mut child = transport::OwnedChild(child);
         let status = child.exit_status(installation_lease);
@@ -297,6 +298,8 @@ impl AcpV2Connection {
         drop(startup_runtime);
         let (connection, status, drained) =
             result.map_err(|error| super::initialization_error(error, &debug_log))?;
+        super::extensions::warn_threads(bypassed_extensions, connection.sessions.clone(), cx)
+            .detach();
         let mut runtime = connection.runtime.borrow_mut();
         let owned = runtime
             .as_mut()

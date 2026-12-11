@@ -396,6 +396,7 @@ dependencies = [
  "indoc",
  "language_model",
  "log",
+ "net",
  "project",
  "release_channel",
  "remote",
@@ -407,10 +408,12 @@ dependencies = [
  "tempfile",
  "terminal",
  "thiserror 2.0.21",
+ "tokio",
  "ui",
  "util",
  "uuid",
  "watch",
+ "windows 0.62.2",
  "zed_credentials_provider",
 ]
 

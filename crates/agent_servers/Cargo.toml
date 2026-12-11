@@ -63,6 +63,15 @@ util.workspace = true
 watch.workspace = true
 zed_credentials_provider.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+net.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+gpui_tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
 env_logger.workspace = true

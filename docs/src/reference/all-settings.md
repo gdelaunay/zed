@@ -7189,6 +7189,38 @@ Both types also accept:
 - `default_config_options`: Default values for the agent's session options, keyed by option ID.
 - `favorite_config_option_values`: Favorited values for the agent's session options, keyed by option ID.
 
+## ACP Extensions {#acp-extensions}
+
+- Description: Programs placed in front of every [external agent](../ai/external-agents.md), that observe its Agent Client Protocol (ACP) traffic. Applies to all external agents at once, without per-agent configuration.
+- Setting: `acp_extensions`
+- Default: `[]`
+
+Each extension declares its ID and level in a manifest file. A `read` extension receives a copy of the traffic in both directions and cannot change it.
+
+```json [settings]
+{
+  "acp_extensions": [
+    {
+      "manifest": "/path/to/acp-trace/acp-extension.json",
+      "command": "node",
+      "args": ["/path/to/acp-trace/index.js"]
+    }
+  ]
+}
+```
+
+**Options**
+
+- `manifest`: Path to the extension's manifest, `acp-extension.json`.
+- `command`: The command that starts the extension.
+- `args`: Arguments passed to the command. Default: `[]`
+- `env`: Environment variables for the command. Default: `{}`
+- `enabled`: Whether the extension runs. Default: `true`
+
+An extension that fails to start, exits, or falls behind is bypassed: the agent keeps working without it, and the thread shows a warning.
+This setting is user-only: project settings cannot add extensions.
+In remote projects, extensions run on your machine, not on the remote host.
+
 ## Collaboration Panel
 
 - Description: Customizations for the collaboration panel.

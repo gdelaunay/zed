@@ -3882,6 +3882,7 @@ impl SettingsWindow {
                 && current_sub_page.link.title.as_ref() == "LLM Providers";
             let is_external_agents_page = current_sub_page.link.json_path == Some("agent_servers");
             let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers");
+            let is_acp_extensions_page = current_sub_page.link.json_path == Some("acp_extensions");
 
             page_header = h_flex()
                 .w_full()
@@ -3942,6 +3943,9 @@ impl SettingsWindow {
                         })
                         .when(is_mcp_servers_page, |this| {
                             this.child(pages::render_add_server_popover(self, window, cx))
+                        })
+                        .when(is_acp_extensions_page, |this| {
+                            this.child(pages::render_add_acp_extension_button(cx))
                         }),
                 )
                 .into_any_element();

@@ -789,6 +789,25 @@ impl From<&str> for LanguageModelProviderSetting {
     }
 }
 
+/// An ACP extension: a program placed in front of every external agent, that observes
+/// (`read`) the ACP flow.
+#[with_fallible_options]
+#[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct AcpExtensionSettingsContent {
+    /// Path to the extension's manifest (`acp-extension.json`), which declares its id and level.
+    pub manifest: PathBuf,
+    /// The command that starts the extension.
+    pub command: PathBuf,
+    /// Default: []
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Default: {}
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    /// Default: true
+    pub enabled: Option<bool>,
+}
+
 #[with_fallible_options]
 #[derive(Default, PartialEq, Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug)]
 #[serde(transparent)]
