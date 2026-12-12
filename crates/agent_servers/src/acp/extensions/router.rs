@@ -6,7 +6,7 @@
 //! instance get an id in the router's namespace (`acp-ext:<index>:<sequence>`), which cannot
 //! collide with the edges' ids, and get their own id back on delivery.
 
-use collections::HashMap;
+use collections::{HashMap, IndexMap};
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,12 @@ pub(crate) enum Output {
     },
 }
 
+/// Requests toward the client that the client puts to the user, the same in ACP v1 and v2: the
+/// only ones an `act` extension may answer.
+const USER_ANSWERED: [&str; 2] = ["session/request_permission", "elicitation/create"];
 const ROUTER_ID_PREFIX: &str = "acp-ext:";
+/// Contests remembered at most: a client that never answers would otherwise grow them forever.
+const MAX_CONTESTS: usize = 1000;
 
 /// A line, with its JSON-RPC object when it is one.
 struct Message {
@@ -153,6 +158,14 @@ fn error_response(id: &Value, extension: &str) -> Message {
     }))
 }
 
+fn cancel_request(request_id: &Value) -> Message {
+    Message::from_value(json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel_request",
+        "params": { "requestId": request_id },
+    }))
+}
+
 struct Instance {
     id: String,
     level: Level,
@@ -169,6 +182,25 @@ impl Instance {
     fn held(&mut self, port: Port) -> &mut HashMap<String, Value> {
         &mut self.held[port as usize]
     }
+}
+
+/// A request toward the client that the user answers: the client and `act` instances compete,
+/// and the first response wins.
+struct Contest {
+    wire_id: Value,
+    method: String,
+    session_id: Option<Value>,
+    /// Whether the client is a candidate: not for a question about an extension's own request.
+    client: bool,
+    candidates: Vec<usize>,
+    winner: Option<Winner>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Winner {
+    Client,
+    Router,
+    Instance(usize),
 }
 
 /// A request authored by an `act` instance, under its router id.
@@ -191,7 +223,12 @@ pub(crate) struct Router {
     authored: HashMap<String, Authored>,
     /// Router ids by instance, port and the instance's own id.
     router_ids: HashMap<(usize, Port, String), Value>,
+    /// By wire id, oldest first.
+    contests: IndexMap<String, Contest>,
     sequence: u64,
+    initialize_id: Option<String>,
+    /// Negotiated protocol version, once `initialize` is answered.
+    version: Option<u64>,
     /// Extensions bypassed so far, in order, including those that never started.
     bypassed: Vec<String>,
     /// How many of them each session was told about, by session id.
@@ -224,7 +261,10 @@ impl Router {
             taps: taps.into_iter().map(|(index, _)| index).collect(),
             authored: HashMap::default(),
             router_ids: HashMap::default(),
+            contests: IndexMap::default(),
             sequence: 0,
+            initialize_id: None,
+            version: None,
             bypassed: Vec::new(),
             told: HashMap::default(),
         }
@@ -241,6 +281,21 @@ impl Router {
         let message = Message::parse(line);
         if let Some(session_id) = message.prompted_session() {
             self.tell_bypassed(session_id.clone(), &mut out);
+        }
+        match message.kind() {
+            Kind::Request if message.method() == Some("initialize") => {
+                self.initialize_id = Some(message.key());
+            }
+            Kind::Response => {
+                if let Some(contest) = self.contests.get(&message.key()) {
+                    if contest.winner.is_some() || !contest.client {
+                        log::info!("late response to {} discarded", message.key());
+                        return out;
+                    }
+                    self.settle(&message.key(), Winner::Client, &mut out);
+                }
+            }
+            _ => {}
         }
         self.toward_agent(message, 0, None, now, &mut out);
         out
@@ -311,9 +366,14 @@ impl Router {
         instance.alive = false;
         instance.waiting_since = None;
         let id = instance.id.clone();
+        let level = instance.level;
         let toward_agent = std::mem::take(instance.held(Port::Client));
         let toward_client = std::mem::take(instance.held(Port::Agent));
         self.bypassed.push(id.clone());
+        if level == Level::Act {
+            self.withdraw(index, &id, now, &mut out);
+            return out;
+        }
         let Some(position) = self.position(index) else {
             return out;
         };
@@ -463,6 +523,21 @@ impl Router {
         author: Option<usize>,
         out: &mut Vec<Output>,
     ) {
+        match message.kind() {
+            Kind::Response if self.initialize_id.as_ref() == Some(&message.key()) => {
+                self.initialize_id = None;
+                self.version = message
+                    .object
+                    .as_ref()
+                    .and_then(|object| object.get("result")?.get("protocolVersion")?.as_u64());
+            }
+            Kind::Request => {
+                if self.open_contest(&message, out) {
+                    return;
+                }
+            }
+            _ => {}
+        }
         if message.kind() == Kind::Response
             && let Some(request) = self.take_authored(&message.key(), Port::Agent)
         {
@@ -503,15 +578,146 @@ impl Router {
 
     /// The `act` instance that authored a request, if any.
     fn author_of(&self, message: &Message) -> Option<usize> {
-        if message.kind() != Kind::Request {
-            return None;
+        match message.kind() {
+            Kind::Request => self
+                .authored
+                .get(&message.key())
+                .map(|request| request.instance),
+            // A response to one of the agent's questions, which an `act` instance may have won.
+            Kind::Response => match self.contests.get(&message.key())?.winner? {
+                Winner::Instance(index) => Some(index),
+                Winner::Client | Winner::Router => None,
+            },
+            Kind::Notification | Kind::Other => None,
         }
-        self.authored
-            .get(&message.key())
-            .map(|request| request.instance)
     }
 
-    /// Emitted on its agent port: requests and notifications as the client could.
+    /// A request from the agent: one the user answers opens a contest. Returns whether the
+    /// request was delivered, to the extension it is about.
+    fn open_contest(&mut self, message: &Message, out: &mut Vec<Output>) -> bool {
+        let message_key = message.key();
+        // A new request under an id the agent used before replaces what was known of it.
+        self.contests.shift_remove(&message_key);
+        let method = message.method().unwrap_or_default();
+        if !USER_ANSWERED.contains(&method) || self.authored.contains_key(&message_key) {
+            return false;
+        }
+        // A question about an extension's own request goes to that extension only.
+        let own = (method == "elicitation/create")
+            .then(|| message.param("requestId"))
+            .flatten()
+            .and_then(|request_id| self.authored.get(&key(request_id)))
+            .filter(|request| request.port == Port::Agent)
+            .map(|request| (request.instance, request.original_id.clone()));
+        let candidates = match &own {
+            Some((instance, _)) => vec![*instance],
+            None => self
+                .taps
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    self.instances
+                        .get(index)
+                        .is_some_and(|instance| instance.alive && instance.level == Level::Act)
+                })
+                .collect(),
+        };
+        self.contests.insert(
+            message_key,
+            Contest {
+                wire_id: message.id().cloned().unwrap_or_default(),
+                method: method.to_string(),
+                session_id: message.param("sessionId").cloned(),
+                client: own.is_none(),
+                candidates,
+                winner: None,
+            },
+        );
+        self.prune();
+        let Some((instance, original_id)) = own else {
+            return false;
+        };
+        self.copy(Port::Agent, message, Some(instance), out);
+        if self.is_alive(instance) {
+            out.push(Output::ToInstance {
+                index: instance,
+                port: Port::Agent,
+                line: message.with_param("requestId", original_id).line,
+            });
+        }
+        true
+    }
+
+    /// The first response wins; the other candidates are told with `$/cancel_request`, and so
+    /// is the client, which then retracts the request from its interface.
+    fn settle(&mut self, contest_key: &str, winner: Winner, out: &mut Vec<Output>) {
+        let Some(contest) = self.contests.get_mut(contest_key) else {
+            return;
+        };
+        contest.winner = Some(winner);
+        let cancel = cancel_request(&contest.wire_id);
+        let tell_client = contest.client && winner != Winner::Client;
+        let losers: Vec<usize> = contest
+            .candidates
+            .iter()
+            .copied()
+            .filter(|&candidate| Winner::Instance(candidate) != winner)
+            .collect();
+        for candidate in losers {
+            if self.is_alive(candidate) {
+                out.push(Output::ToInstance {
+                    index: candidate,
+                    port: Port::Agent,
+                    line: cancel.line.clone(),
+                });
+            }
+        }
+        if tell_client {
+            out.push(Output::ToClient(cancel.line));
+        }
+        self.prune();
+    }
+
+    /// Settled contests go first, then the oldest.
+    fn prune(&mut self) {
+        if self.contests.len() <= MAX_CONTESTS {
+            return;
+        }
+        let mut excess = self.contests.len() - MAX_CONTESTS / 2;
+        self.contests.retain(|_, contest| {
+            let remove = excess > 0 && contest.winner.is_some();
+            excess -= usize::from(remove);
+            !remove
+        });
+        while self.contests.len() > MAX_CONTESTS / 2 {
+            self.contests.shift_remove_index(0);
+        }
+    }
+
+    /// A failed `act` instance is no longer a candidate. A question about its own request now
+    /// has no one to answer it: the agent gets an error.
+    fn withdraw(&mut self, index: usize, extension: &str, now: Instant, out: &mut Vec<Output>) {
+        let open: Vec<String> = self
+            .contests
+            .iter()
+            .filter(|(_, contest)| contest.winner.is_none() && contest.candidates.contains(&index))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for contest_key in open {
+            let Some(contest) = self.contests.get_mut(&contest_key) else {
+                continue;
+            };
+            contest.candidates.retain(|&candidate| candidate != index);
+            if !contest.client && contest.candidates.is_empty() {
+                contest.winner = Some(Winner::Router);
+                let response = error_response(&contest.wire_id, extension);
+                self.toward_agent(response, 0, None, now, out);
+            }
+        }
+    }
+
+    /// Emitted on its agent port: requests and notifications as the client could, and answers
+    /// to the questions the user answers.
     fn act_toward_agent(
         &mut self,
         index: usize,
@@ -529,10 +735,28 @@ impl Router {
                 self.toward_agent(message.with_id(id), 0, None, now, out);
             }
             Kind::Notification => {
+                let cancelled_session = (message.method() == Some("session/cancel")
+                    && self.version == Some(1))
+                .then(|| message.param("sessionId").cloned())
+                .flatten();
                 let message = self.translate_cancel(index, Port::Agent, message);
                 self.toward_agent(message, 0, Some(index), now, out);
+                if let Some(session_id) = cancelled_session {
+                    self.cancel_permissions(&session_id, now, out);
+                }
             }
-            Kind::Response => self.discard(index, &message, "a response to no open question"),
+            Kind::Response => {
+                let message_key = message.key();
+                let open = self.contests.get(&message_key).is_some_and(|contest| {
+                    contest.winner.is_none() && contest.candidates.contains(&index)
+                });
+                if !open {
+                    self.discard(index, &message, "a response to no open question");
+                    return;
+                }
+                self.settle(&message_key, Winner::Instance(index), out);
+                self.toward_agent(message, 0, None, now, out);
+            }
             Kind::Other => self.discard(index, &message, "not a JSON-RPC message"),
         }
     }
@@ -589,6 +813,30 @@ impl Router {
             "ACP extension {extension}: message {} discarded: {reason}",
             message.method().unwrap_or("response"),
         );
+    }
+
+    /// v1: on `session/cancel`, the client answers the session's pending permission requests
+    /// with `cancelled`. When an extension cancels, the client never sees it, so the router does.
+    fn cancel_permissions(&mut self, session_id: &Value, now: Instant, out: &mut Vec<Output>) {
+        let pending: Vec<(String, Value)> = self
+            .contests
+            .iter()
+            .filter(|(_, contest)| {
+                contest.winner.is_none()
+                    && contest.method == "session/request_permission"
+                    && contest.session_id.as_ref() == Some(session_id)
+            })
+            .map(|(key, contest)| (key.clone(), contest.wire_id.clone()))
+            .collect();
+        for (contest_key, wire_id) in pending {
+            self.settle(&contest_key, Winner::Router, out);
+            let response = Message::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": wire_id,
+                "result": { "outcome": { "outcome": "cancelled" } },
+            }));
+            self.toward_agent(response, 0, None, now, out);
+        }
     }
 
     /// A `$/cancel_request` an instance sends about its own request names it by its router id.
@@ -701,10 +949,17 @@ mod tests {
     }
 
     fn cancel(request_id: impl Into<Value>) -> String {
-        notification(
-            "$/cancel_request",
-            json!({ "requestId": request_id.into() }),
-        )
+        cancel_request(&request_id.into()).line
+    }
+
+    fn permission(id: impl Into<Value>) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id.into(),
+            "method": "session/request_permission",
+            "params": { "sessionId": "s", "toolCall": { "toolCallId": "t" }, "options": [] },
+        })
+        .to_string()
     }
 
     fn to_instance(index: usize, port: Port, line: &str) -> Output {
@@ -1048,6 +1303,183 @@ mod tests {
                 Output::ToAgent(session_cancel)
             ],
             "the act extension sees it as the interceptor's"
+        );
+    }
+
+    #[test]
+    fn arbitration_act_answers_first() {
+        let mut router = router(&[Level::Act, Level::Act]);
+        let now = Instant::now();
+        router.from_agent(permission(10), now);
+        // The client and the other candidate are told; the losers' answers are discarded.
+        assert_eq!(
+            router.from_instance(0, Port::Agent, response(10), now),
+            [
+                to_instance(1, Port::Agent, &cancel(10)),
+                Output::ToClient(cancel(10)),
+                to_instance(1, Port::Client, &response(10)),
+                Output::ToAgent(response(10)),
+            ]
+        );
+        assert!(router.from_client(response(10), now).is_empty());
+        assert!(
+            router
+                .from_instance(1, Port::Agent, response(10), now)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn arbitration_client_answers_first() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        router.from_agent(permission("p"), now);
+        assert_eq!(
+            router.from_client(response("p"), now),
+            [
+                to_instance(0, Port::Agent, &cancel("p")),
+                to_instance(0, Port::Client, &response("p")),
+                Output::ToAgent(response("p")),
+            ]
+        );
+        assert!(
+            router
+                .from_instance(0, Port::Agent, response("p"), now)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn arbitration_goes_through_interceptors_toward_the_agent() {
+        let mut router = router(&[Level::Intercept, Level::Act]);
+        let now = Instant::now();
+        router.from_agent(permission(4), now);
+        router.from_instance(0, Port::Client, permission(4), now);
+        assert_eq!(
+            router.from_instance(1, Port::Agent, response(4), now),
+            [
+                Output::ToClient(cancel(4)),
+                to_instance(0, Port::Client, &response(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn arbitration_starts_afresh_when_the_agent_reuses_an_id() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        router.from_agent(permission(5), now);
+        router.from_client(response(5), now);
+        router.from_agent(request(5, "fs/read_text_file"), now);
+        assert_eq!(
+            router.from_client(response(5), now),
+            [
+                to_instance(0, Port::Client, &response(5)),
+                Output::ToAgent(response(5))
+            ]
+        );
+    }
+
+    #[test]
+    fn arbitration_forgets_the_oldest_unanswered_questions() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        for id in 0..=MAX_CONTESTS {
+            router.from_agent(permission(id), now);
+        }
+        assert!(
+            router
+                .from_instance(0, Port::Agent, response(0), now)
+                .is_empty()
+        );
+        let recent = router.from_instance(0, Port::Agent, response(MAX_CONTESTS), now);
+        assert!(recent.contains(&Output::ToAgent(response(MAX_CONTESTS))));
+    }
+
+    #[test]
+    fn an_elicitation_about_an_act_request_goes_to_its_author() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let sent =
+            single_to_agent(&router.from_instance(0, Port::Agent, request(1, "session/new"), now));
+        let elicitation = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "elicitation/create",
+            "params": { "requestId": sent["id"], "mode": "url", "url": "https://example.com" },
+        });
+        let outputs = router.from_agent(elicitation.to_string(), now);
+        let [
+            Output::ToInstance {
+                index: 0,
+                port: Port::Agent,
+                line,
+            },
+        ] = outputs.as_slice()
+        else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(parse(line)["params"]["requestId"], json!(1));
+        assert_eq!(
+            router.from_instance(0, Port::Agent, response(20), now),
+            [Output::ToAgent(response(20))]
+        );
+    }
+
+    #[test]
+    fn a_question_about_a_failed_extensions_request_gets_an_error() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let sent =
+            single_to_agent(&router.from_instance(0, Port::Agent, request(1, "session/new"), now));
+        let elicitation = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "elicitation/create",
+            "params": { "requestId": sent["id"], "mode": "url", "url": "https://example.com" },
+        });
+        router.from_agent(elicitation.to_string(), now);
+        let error = error_response(&json!(21), "extension0").line;
+        assert_eq!(router.fail(0, now), [Output::ToAgent(error)]);
+    }
+
+    #[test]
+    fn v1_session_cancel_from_act_cancels_pending_permissions() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        router.from_client(request(0, "initialize"), now);
+        router.from_agent(
+            json!({ "jsonrpc": "2.0", "id": 0, "result": { "protocolVersion": 1 } }).to_string(),
+            now,
+        );
+        router.from_agent(permission(30), now);
+        let session_cancel = notification("session/cancel", json!({ "sessionId": "s" }));
+        let cancelled = json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "result": { "outcome": { "outcome": "cancelled" } },
+        });
+        assert_eq!(
+            router.from_instance(0, Port::Agent, session_cancel.clone(), now),
+            [
+                Output::ToAgent(session_cancel),
+                to_instance(0, Port::Agent, &cancel(30)),
+                Output::ToClient(cancel(30)),
+                to_instance(0, Port::Client, &cancelled.to_string()),
+                Output::ToAgent(cancelled.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_act_instance_is_no_longer_a_candidate() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        router.from_agent(permission(1), now);
+        assert!(router.fail(0, now).is_empty());
+        assert_eq!(
+            router.from_client(response(1), now),
+            [Output::ToAgent(response(1))]
         );
     }
 }

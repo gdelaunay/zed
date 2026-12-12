@@ -7195,7 +7195,7 @@ Both types also accept:
 - Setting: `acp_extensions`
 - Default: `[]`
 
-Each extension declares its ID and level in a manifest file. A `read` extension receives a copy of the traffic in both directions and cannot change it. An `act` extension also receives a copy, and can send its own requests and notifications to the agent, such as a prompt: the thread shows the turns it starts. An `intercept` extension sits inline and can modify, hold, or answer messages. Intercepting extensions are chained in list order.
+Each extension declares its ID and level in a manifest file. A `read` extension receives a copy of the traffic in both directions and cannot change it. An `act` extension also receives a copy, and can send its own requests and notifications to the agent, such as a prompt: the thread shows the turns it starts. It can also answer the questions the agent asks you, such as tool permissions: the first answer wins, and the question disappears from the thread. An `intercept` extension sits inline and can modify, hold, or answer messages. Intercepting extensions are chained in list order.
 
 ```json [settings]
 {
