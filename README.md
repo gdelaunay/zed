@@ -1,48 +1,52 @@
-# Zed
+# Zed with ACP extensions
 
-[![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
-[![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
+A fork of [Zed](https://github.com/zed-industries/zed) that implements [ACP extensions](https://github.com/gdelaunay/acp-extensions): programs installed once in the client and applied to every ACP agent, in plain ACP, with no protocol change.
 
-Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
+https://github.com/user-attachments/assets/819bd367-7733-48d6-ac66-65619e14e333
 
----
+> [!IMPORTANT]
+> This is a prototype to show the model works end to end, built with the help of an AI assistant. It is not an official contribution to Zed.
 
-### Installation
+## What it does
 
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
+- **Install once, applies to every agent**: Claude, Codex, Gemini or any agent from the ACP registry, with no per-agent configuration.
+- **Three levels**, enforced by how Zed wires the extension:
+  - `read` gets a copy of the flow;
+  - `act` can also send its own messages and answer the agent's questions;
+  - `intercept` sits inline and can change, hold or answer any message.
+- **Install from a registry**: extensions are listed next to agents in the ACP Registry page, with their level. An extension keeps the level it was installed with: a higher one must be allowed again.
+- **Ordering**: intercepting extensions run in the order you choose.
+- **Fail-open by default**: an extension that fails or stalls is bypassed, and the thread says so. Set `"on_failure": "close"` to close the connection instead.
+- **Zed methods for extensions**: `_zed.dev/list_threads`, `_zed.dev/open_thread` and `_zed.dev/new_thread`, served to extensions only, never to agents.
 
-Other platforms are not yet available:
+## Branch
 
-- Web ([tracking discussion](https://github.com/zed-industries/zed/discussions/26195))
+[`acp-extensions/rework`](https://github.com/gdelaunay/zed/tree/acp-extensions/rework) is split into commits, each one a pull request to propose in turn. This README and the default registry are the only fork-specific commits.
 
-### Developing Zed
+## Try it
 
-- [Building Zed for macOS](./docs/src/development/macos.md)
-- [Building Zed for Linux](./docs/src/development/linux.md)
-- [Building Zed for Windows](./docs/src/development/windows.md)
+Build Zed from this branch as usual ([macOS](docs/src/development/macos.md), [Linux](docs/src/development/linux.md), [Windows](docs/src/development/windows.md)), then open the ACP Registry page and switch to Extensions.
 
-### Contributing
+The registry comes from the [acp-registry fork](https://github.com/gdelaunay/acp-registry/tree/acp-extensions), set by `acp_registry_url`. A local extension can also be declared by hand:
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
+```json
+{
+  "acp_extensions": [
+    {
+      "manifest": "/path/to/acp-extension.json",
+      "command": "node",
+      "args": ["/path/to/main.js"]
+    }
+  ]
+}
+```
 
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
+## Example extensions
 
-### Licensing
+- [acp-companion](https://github.com/gdelaunay/acp-companion) (`intercept`): a sticker and a mood in the reply.
+- [acp-trace](https://github.com/gdelaunay/acp-trace) (`read`): session traces to JSONL and OpenTelemetry.
+- [acp-shout](https://github.com/gdelaunay/acp-shout) (`intercept`): a minimal one, to try a chain.
 
-Zed source code is licensed primarily under GPL-3.0-or-later, with Apache-2.0 components where marked.
+## License
 
-License information for third party dependencies must be correctly provided for CI to pass.
-
-We use [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) to automatically comply with open source licenses. If CI is failing, check the following:
-
-- Is it showing a `no license specified` error for a crate you've created? If so, add `publish = false` under `[package]` in your crate's Cargo.toml.
-- Is the error `failed to satisfy license requirements` for a dependency? If so, first determine what license the project has and whether this system is sufficient to comply with this license's requirements. If you're unsure, ask a lawyer. Once you've verified that this system is acceptable add the license's SPDX identifier to the `accepted` array in `script/licenses/zed-licenses.toml`.
-- Is `cargo-about` unable to find the license for a dependency? If so, add a clarification field at the end of `script/licenses/zed-licenses.toml`, as specified in the [cargo-about book](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#crate-configuration).
-
-## Sponsorship
-
-Zed is developed by **Zed Industries, Inc.**, a for-profit company.
-
-If you’d like to financially support the project, you can do so via GitHub Sponsors.
-Sponsorships go directly to Zed Industries and are used as general company revenue.
-There are no perks or entitlements associated with sponsorship.
+Same as Zed. See the [upstream repository](https://github.com/zed-industries/zed).
