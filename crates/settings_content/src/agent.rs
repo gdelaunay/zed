@@ -790,14 +790,21 @@ impl From<&str> for LanguageModelProviderSetting {
 }
 
 /// An ACP extension: a program placed in front of every external agent, that observes (`read`),
-/// acts on (`act`) or intercepts (`intercept`) the ACP flow.
+/// acts on (`act`) or intercepts (`intercept`) the ACP flow. Either installed from the ACP
+/// registry (`registry` and `level`), or local (`manifest` and `command`).
 #[with_fallible_options]
 #[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct AcpExtensionSettingsContent {
-    /// Path to the extension's manifest (`acp-extension.json`), which declares its id and level.
-    pub manifest: PathBuf,
-    /// The command that starts the extension.
-    pub command: PathBuf,
+    /// Id of the extension in the ACP registry.
+    pub registry: Option<String>,
+    /// Level a registry extension was installed with. It does not run if the registry later
+    /// declares a higher one.
+    pub level: Option<AcpExtensionLevel>,
+    /// Path to a local extension's manifest (`acp-extension.json`), which declares its id and
+    /// level.
+    pub manifest: Option<PathBuf>,
+    /// The command that starts a local extension.
+    pub command: Option<PathBuf>,
     /// Default: []
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -815,6 +822,30 @@ pub struct AcpExtensionSettingsContent {
     ///
     /// Default: bypass
     pub on_failure: Option<AcpExtensionOnFailure>,
+}
+
+/// What an ACP extension may do, in increasing order.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpExtensionLevel {
+    /// Receives a copy of the traffic.
+    Read,
+    /// Also sends its own messages, and answers the agent's questions to the user.
+    Act,
+    /// Sits inline, and can modify, hold or answer messages.
+    Intercept,
 }
 
 /// What happens when an ACP extension fails.

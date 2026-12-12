@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{ReadGlobal as _, ScrollHandle, prelude::*};
-use settings::{AcpExtensionOnFailure, SettingsStore, update_settings_file};
+use settings::{
+    AcpExtensionOnFailure, AcpExtensionSettingsContent, SettingsStore, update_settings_file,
+};
 use ui::{
     AiSettingItem, AiSettingItemSource, AiSettingItemStatus, Divider, Switch, ToggleState, Tooltip,
     prelude::*,
@@ -10,12 +12,45 @@ use ui::{
 use crate::SettingsWindow;
 
 struct ExtensionRow {
-    manifest: PathBuf,
+    key: ExtensionKey,
     enabled: bool,
     closes_on_failure: bool,
 }
 
-/// The extension's folder name: rendering must not read the manifest from disk.
+/// What identifies an entry of the `acp_extensions` setting.
+#[derive(Clone, PartialEq)]
+struct ExtensionKey {
+    registry: Option<String>,
+    manifest: Option<PathBuf>,
+}
+
+impl ExtensionKey {
+    fn of(entry: &AcpExtensionSettingsContent) -> Self {
+        Self {
+            registry: entry.registry.clone(),
+            manifest: entry.manifest.clone(),
+        }
+    }
+
+    /// The registry id, or a local extension's folder name: rendering must not read the
+    /// manifest from disk.
+    fn name(&self) -> SharedString {
+        match (&self.registry, &self.manifest) {
+            (Some(id), _) => id.clone().into(),
+            (None, Some(manifest)) => display_name(manifest),
+            (None, None) => SharedString::new_static("Incomplete entry"),
+        }
+    }
+
+    fn element_id(&self) -> String {
+        match (&self.registry, &self.manifest) {
+            (Some(id), _) => format!("registry-{id}"),
+            (None, Some(manifest)) => manifest.display().to_string(),
+            (None, None) => "incomplete".to_string(),
+        }
+    }
+}
+
 fn display_name(manifest: &Path) -> SharedString {
     manifest
         .parent()
@@ -76,7 +111,7 @@ fn collect_extensions(cx: &App) -> Vec<ExtensionRow> {
         .into_iter()
         .flatten()
         .map(|entry| ExtensionRow {
-            manifest: entry.manifest.clone(),
+            key: ExtensionKey::of(entry),
             enabled: entry.enabled.unwrap_or(true),
             closes_on_failure: entry.on_failure == Some(AcpExtensionOnFailure::Close),
         })
@@ -100,20 +135,20 @@ fn render_empty_state(cx: &App) -> AnyElement {
 }
 
 fn render_extension(extension: ExtensionRow) -> impl IntoElement {
-    let element_id = extension.manifest.display().to_string();
+    let element_id = extension.key.element_id();
 
     let enabled_switch = Switch::new(
         SharedString::from(format!("enable-{element_id}")),
         extension.enabled.into(),
     )
     .on_click({
-        let manifest = extension.manifest.clone();
+        let key = extension.key.clone();
         move |state, _, cx| {
             let enabled = state == &ToggleState::Selected;
-            let manifest = manifest.clone();
+            let key = key.clone();
             update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
                 for entry in settings.acp_extensions.iter_mut().flatten() {
-                    if entry.manifest == manifest {
+                    if ExtensionKey::of(entry) == key {
                         entry.enabled = Some(enabled);
                     }
                 }
@@ -136,17 +171,17 @@ fn render_extension(extension: ExtensionRow) -> impl IntoElement {
         "The agent goes on without this extension if it fails"
     }))
     .on_click({
-        let manifest = extension.manifest.clone();
+        let key = extension.key.clone();
         let on_failure = if extension.closes_on_failure {
             AcpExtensionOnFailure::Bypass
         } else {
             AcpExtensionOnFailure::Close
         };
         move |_, _, cx| {
-            let manifest = manifest.clone();
+            let key = key.clone();
             update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
                 for entry in settings.acp_extensions.iter_mut().flatten() {
-                    if entry.manifest == manifest {
+                    if ExtensionKey::of(entry) == key {
                         entry.on_failure = Some(on_failure);
                     }
                 }
@@ -164,12 +199,12 @@ fn render_extension(extension: ExtensionRow) -> impl IntoElement {
     .tab_index(0isize)
     .tooltip(Tooltip::text("Remove Extension"))
     .on_click({
-        let manifest = extension.manifest.clone();
+        let key = extension.key.clone();
         move |_, _, cx| {
-            let manifest = manifest.clone();
+            let key = key.clone();
             update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
                 if let Some(extensions) = settings.acp_extensions.as_mut() {
-                    extensions.retain(|entry| entry.manifest != manifest);
+                    extensions.retain(|entry| ExtensionKey::of(entry) != key);
                 }
             });
         }
@@ -177,7 +212,7 @@ fn render_extension(extension: ExtensionRow) -> impl IntoElement {
 
     AiSettingItem::new(
         SharedString::from(format!("acp-extension-{element_id}")),
-        display_name(&extension.manifest),
+        extension.key.name(),
         AiSettingItemStatus::Stopped,
         AiSettingItemSource::Custom,
     )

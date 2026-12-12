@@ -7195,7 +7195,7 @@ Both types also accept:
 - Setting: `acp_extensions`
 - Default: `[]`
 
-Each extension declares its ID and level in a manifest file. A `read` extension receives a copy of the traffic in both directions and cannot change it. An `act` extension also receives a copy, and can send its own requests and notifications to the agent, such as a prompt: the thread shows the turns it starts. It can also answer the questions the agent asks you, such as tool permissions: the first answer wins, and the question disappears from the thread. An `intercept` extension sits inline and can modify, hold, or answer messages. Intercepting extensions are chained in list order.
+An extension is installed from the ACP registry, or local. A local extension declares its ID and level in a manifest file. A `read` extension receives a copy of the traffic in both directions and cannot change it. An `act` extension also receives a copy, and can send its own requests and notifications to the agent, such as a prompt: the thread shows the turns it starts. It can also answer the questions the agent asks you, such as tool permissions: the first answer wins, and the question disappears from the thread. An `intercept` extension sits inline and can modify, hold, or answer messages. Intercepting extensions are chained in list order.
 
 ```json [settings]
 {
@@ -7209,11 +7209,21 @@ Each extension declares its ID and level in a manifest file. A `read` extension 
 }
 ```
 
+A registry extension is downloaded and updated like a registry agent:
+
+```json [settings]
+{
+  "acp_extensions": [{ "registry": "acp-trace", "level": "read" }]
+}
+```
+
 **Options**
 
-- `manifest`: Path to the extension's manifest, `acp-extension.json`.
-- `command`: The command that starts the extension.
-- `args`: Arguments passed to the command. Default: `[]`
+- `registry`: ID of the extension in the [ACP registry](#acp-registry-url).
+- `level`: The level the registry extension was installed with. If the registry later declares a higher level, the extension does not run until you install it again.
+- `manifest`: Path to a local extension's manifest, `acp-extension.json`.
+- `command`: The command that starts a local extension.
+- `args`: Arguments passed to the command of a local extension. Default: `[]`
 - `env`: Environment variables for the command. Default: `{}`
 - `enabled`: Whether the extension runs. Default: `true`
 - `stall_timeout`: Seconds an intercepting extension may hold a message without output before it is bypassed. Default: `30`, minimum: `1`
@@ -7222,7 +7232,13 @@ Each extension declares its ID and level in a manifest file. A `read` extension 
 An extension that fails to start, exits, stalls, or falls behind is bypassed: the agent keeps working without it, and the thread shows a warning. With `"on_failure": "close"`, the connection closes instead, and the thread shows the agent as stopped, with the reason.
 Changes apply to new connections: open threads offer to reconnect.
 This setting is user-only: project settings cannot add extensions.
-In remote projects, extensions run on your machine, not on the remote host.
+In remote projects, extensions are installed and run on your machine, not on the remote host.
+
+## ACP Registry URL {#acp-registry-url}
+
+- Description: The registry that lists the agents and ACP extensions you can install.
+- Setting: `acp_registry_url`
+- Default: `"https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"`
 
 ## Collaboration Panel
 

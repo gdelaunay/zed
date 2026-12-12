@@ -1,6 +1,7 @@
 //! ACP extensions: programs placed in front of every external agent, which observe (`read`), act
 //! on (`act`) or intercept (`intercept`) its ACP flow, using ACP only. Declared in the `acp_extensions` user setting; listing an extension
-//! there is the user's consent to its declared level.
+//! there is the user's consent to its declared level. A registry extension keeps the level it was
+//! installed with: if the registry later declares a higher one, it does not run.
 //!
 //! For each connection, every enabled extension gets its own instance. Its client port is its
 //! standard I/O; its agent port is a local endpoint whose path it reads in
@@ -22,11 +23,15 @@ use futures::{
     io::BufReader,
     stream::BoxStream,
 };
-use gpui::{AsyncApp, BackgroundExecutor, Task};
+use gpui::{AppContext as _, AsyncApp, BackgroundExecutor, Task, WeakEntity};
+use project::{
+    AgentRegistryStore, Project, ProjectEnvironment, RegistryExtension,
+    agent_server_store::{AgentInstallationLease, AgentServerCommand, install_registry_extension},
+};
 use router::{Level, Output, Port, Router};
 use serde::Deserialize;
 use serde_json::Value;
-use settings::{AcpExtensionOnFailure, RegisterSetting, Settings};
+use settings::{AcpExtensionLevel, AcpExtensionOnFailure, RegisterSetting, Settings};
 use std::{
     cell::RefCell,
     io,
@@ -55,13 +60,27 @@ pub struct AcpExtensionsSettings(pub Vec<AcpExtensionSettings>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcpExtensionSettings {
-    pub manifest: PathBuf,
-    pub command: PathBuf,
-    pub args: Vec<String>,
+    pub source: AcpExtensionSource,
     pub env: HashMap<String, String>,
     pub enabled: bool,
     pub stall_timeout: Duration,
     pub on_failure: AcpExtensionOnFailure,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AcpExtensionSource {
+    /// Installed from the ACP registry, with the level it was installed with.
+    Registry {
+        id: String,
+        level: Option<AcpExtensionLevel>,
+    },
+    Local {
+        manifest: PathBuf,
+        command: PathBuf,
+        args: Vec<String>,
+    },
+    /// An entry with neither `registry`, nor `manifest` and `command`: reported as not started.
+    Incomplete,
 }
 
 impl Settings for AcpExtensionsSettings {
@@ -73,9 +92,18 @@ impl Settings for AcpExtensionsSettings {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|entry| AcpExtensionSettings {
-                    manifest: entry.manifest,
-                    command: entry.command,
-                    args: entry.args,
+                    source: match (entry.registry, entry.manifest, entry.command) {
+                        (Some(id), _, _) => AcpExtensionSource::Registry {
+                            id,
+                            level: entry.level,
+                        },
+                        (None, Some(manifest), Some(command)) => AcpExtensionSource::Local {
+                            manifest,
+                            command,
+                            args: entry.args,
+                        },
+                        _ => AcpExtensionSource::Incomplete,
+                    },
                     env: entry.env,
                     enabled: entry.enabled.unwrap_or(true),
                     // Zero would bypass an extension as soon as it holds a request.
@@ -93,21 +121,125 @@ impl Settings for AcpExtensionsSettings {
 #[derive(Deserialize)]
 struct Manifest {
     id: String,
-    level: String,
+    level: AcpExtensionLevel,
 }
 
-fn read_manifest(path: &Path) -> Result<(String, Level)> {
+fn read_manifest(path: &Path) -> Result<Manifest> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read manifest {}", path.display()))?;
-    let manifest: Manifest = serde_json::from_str(&text)
-        .with_context(|| format!("invalid manifest {}", path.display()))?;
-    let level = match manifest.level.as_str() {
-        "read" => Level::Read,
-        "intercept" => Level::Intercept,
-        "act" => Level::Act,
-        other => anyhow::bail!("{}: unknown level {other}", manifest.id),
+    serde_json::from_str(&text).with_context(|| format!("invalid manifest {}", path.display()))
+}
+
+impl From<AcpExtensionLevel> for Level {
+    fn from(level: AcpExtensionLevel) -> Self {
+        match level {
+            AcpExtensionLevel::Read => Level::Read,
+            AcpExtensionLevel::Act => Level::Act,
+            AcpExtensionLevel::Intercept => Level::Intercept,
+        }
+    }
+}
+
+/// A registry extension, installed and ready to start.
+struct Installed {
+    level: AcpExtensionLevel,
+    command: AgentServerCommand,
+    installation_lease: Option<AgentInstallationLease>,
+}
+
+/// Installs a registry extension if needed. `None` for a local extension.
+async fn install(
+    entry: &AcpExtensionSettings,
+    project: &WeakEntity<Project>,
+    cx: &mut AsyncApp,
+) -> Result<Option<Installed>> {
+    let (id, installed_level) = match &entry.source {
+        AcpExtensionSource::Local { .. } => return Ok(None),
+        AcpExtensionSource::Incomplete => {
+            anyhow::bail!("an ACP extension needs `registry`, or `manifest` and `command`")
+        }
+        AcpExtensionSource::Registry { id, level } => (id, level),
     };
-    Ok((manifest.id, level))
+    let extension = registry_extension(id, cx)
+        .await
+        .with_context(|| format!("{id} is not in the ACP registry"))?;
+    check_level(id, extension.level, *installed_level)?;
+    let resolved = project
+        .update(cx, |project, cx| {
+            let managed_resources = project
+                .managed_resources()
+                .cloned()
+                .context("registry extensions cannot be installed in shared projects")?;
+            // In a remote project, the project's environment is the remote host's.
+            let environment = if project.is_local() {
+                project.environment().clone()
+            } else {
+                cx.new(|cx| {
+                    ProjectEnvironment::new(None, WeakEntity::new_invalid(), None, false, cx)
+                })
+            };
+            anyhow::Ok(install_registry_extension(
+                &extension,
+                entry.env.clone(),
+                project.fs().clone(),
+                cx.http_client(),
+                managed_resources,
+                environment,
+                cx,
+            ))
+        })??
+        .await?;
+    Ok(Some(Installed {
+        level: extension.level,
+        command: resolved.command,
+        installation_lease: resolved.installation_lease,
+    }))
+}
+
+/// A registry extension runs only at the level it was installed with, or a lower one.
+fn check_level(
+    id: &str,
+    declared: AcpExtensionLevel,
+    installed: Option<AcpExtensionLevel>,
+) -> Result<()> {
+    anyhow::ensure!(
+        installed.is_some_and(|installed| declared <= installed),
+        "{id} now declares the {} level, higher than it was installed with",
+        Level::from(declared).name()
+    );
+    Ok(())
+}
+
+/// An extension of the registry, once the registry is loaded: a connection can start before.
+async fn registry_extension(id: &str, cx: &mut AsyncApp) -> Option<RegistryExtension> {
+    let store = cx.update(|cx| AgentRegistryStore::try_global(cx))?;
+    loop {
+        let (loaded, notified) = cx.update(|cx| {
+            let registry = store.read(cx);
+            let extension = registry
+                .extensions()
+                .iter()
+                .find(|extension| extension.id().as_ref() == id)
+                .cloned();
+            if extension.is_some() || !registry.is_loading() {
+                return (Some(extension), None);
+            }
+            let (sender, receiver) = oneshot::channel();
+            let mut sender = Some(sender);
+            let subscription = cx.observe(&store, move |_, _| {
+                if let Some(sender) = sender.take() {
+                    sender.send(()).ok();
+                }
+            });
+            (None, Some((receiver, subscription)))
+        });
+        if let Some(extension) = loaded {
+            return extension;
+        }
+        if let Some((receiver, _subscription)) = notified {
+            receiver.await.ok();
+        }
+    }
 }
 
 pub(super) type Lines = BoxStream<'static, io::Result<String>>;
@@ -141,6 +273,7 @@ pub(super) fn wrap(
     incoming: Lines,
     outgoing: LineSink,
     cwd: Option<PathBuf>,
+    project: WeakEntity<Project>,
     debug_log: AcpDebugLog,
     cx: &AsyncApp,
 ) -> Wrapped {
@@ -164,15 +297,33 @@ pub(super) fn wrap(
     let executor = cx.background_executor().clone();
     let (client_tx, client_rx) = mpsc::unbounded::<String>();
     let (to_client, from_router) = mpsc::unbounded::<io::Result<String>>();
-    // Launching reads manifests and creates endpoints: file system work, kept off the foreground.
-    executor
-        .spawn({
-            let executor = executor.clone();
-            async move {
+    // The flow waits in the channels while extensions are installed and started. Installing
+    // goes through the project's stores, on the foreground; launching reads manifests and
+    // creates endpoints, file system work kept off the foreground.
+    cx.spawn(async move |cx| {
+        let installed = futures::future::join_all(entries.iter().map(|entry| {
+            let mut cx = cx.clone();
+            let project = &project;
+            async move { install(entry, project, &mut cx).await }
+        }))
+        .await;
+        executor
+            .clone()
+            .spawn(async move {
                 let mut pending = Vec::new();
                 let mut not_started = Vec::new();
-                for entry in &entries {
-                    match launch(entry, cwd.as_ref(), &debug_log, &runtime, &executor) {
+                for (entry, installed) in entries.iter().zip(installed) {
+                    let launched = installed.and_then(|installed| {
+                        launch(
+                            entry,
+                            installed,
+                            cwd.as_ref(),
+                            &debug_log,
+                            &runtime,
+                            &executor,
+                        )
+                    });
+                    match launched {
                         Ok(instance) => pending.push(instance),
                         Err(error) => {
                             log::warn!("ACP extension not started: {error:#}");
@@ -194,9 +345,10 @@ pub(super) fn wrap(
                     debug_log,
                 };
                 run(instances, not_started, edges, executor).await;
-            }
-        })
-        .detach();
+            })
+            .detach();
+    })
+    .detach();
     let outgoing = client_tx.sink_map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
     Wrapped {
         incoming: from_router.boxed(),
@@ -207,8 +359,12 @@ pub(super) fn wrap(
 
 /// How the user knows an extension: its id, or its manifest path when unreadable.
 fn name(entry: &AcpExtensionSettings) -> String {
-    read_manifest(&entry.manifest)
-        .map_or_else(|_| entry.manifest.display().to_string(), |(id, _)| id)
+    match &entry.source {
+        AcpExtensionSource::Registry { id, .. } => id.clone(),
+        AcpExtensionSource::Local { manifest, .. } => read_manifest(manifest)
+            .map_or_else(|_| manifest.display().to_string(), |manifest| manifest.id),
+        AcpExtensionSource::Incomplete => "an incomplete entry".to_string(),
+    }
 }
 
 /// Shows the extensions' events in the sessions' threads, until the connection ends.
@@ -279,7 +435,7 @@ pub(super) fn update_threads(
 struct Pending {
     id: String,
     level: Level,
-    child: OwnedChild,
+    process: Process,
     stdin: mpsc::UnboundedSender<String>,
     stdout: Lines,
     endpoint: port::Endpoint,
@@ -288,27 +444,60 @@ struct Pending {
     on_failure: AcpExtensionOnFailure,
 }
 
+/// An instance's process, and the installation it runs from, kept until it is killed.
+struct Process {
+    _child: OwnedChild,
+    _installation_lease: Option<AgentInstallationLease>,
+}
+
+/// Starts a local extension, or a registry one once `installed`.
 fn launch(
     entry: &AcpExtensionSettings,
+    installed: Option<Installed>,
     cwd: Option<&PathBuf>,
     debug_log: &AcpDebugLog,
     runtime: &port::Runtime,
     executor: &BackgroundExecutor,
 ) -> Result<Pending> {
-    let (id, level) = read_manifest(&entry.manifest)?;
+    let (id, level, extension_command, installation_lease) = match (&entry.source, installed) {
+        (
+            AcpExtensionSource::Local {
+                manifest,
+                command,
+                args,
+            },
+            _,
+        ) => {
+            let manifest = read_manifest(manifest)?;
+            let command = AgentServerCommand {
+                path: command.clone(),
+                args: args.clone(),
+                env: Some(entry.env.clone()),
+            };
+            (manifest.id, manifest.level, command, None)
+        }
+        (AcpExtensionSource::Registry { id, .. }, Some(installed)) => (
+            id.clone(),
+            installed.level,
+            installed.command,
+            installed.installation_lease,
+        ),
+        _ => anyhow::bail!("{} is not installed", name(entry)),
+    };
+    let level = Level::from(level);
     let endpoint = port::Endpoint::new(runtime)?;
     let builder = ShellBuilder::new(&Shell::System, cfg!(windows))
         .non_interactive()
         .literal_args();
-    let mut command =
-        builder.build_std_command(Some(entry.command.display().to_string()), &entry.args);
-    command.envs(&entry.env);
+    let path = extension_command.path.display().to_string();
+    let mut command = builder.build_std_command(Some(path.clone()), &extension_command.args);
+    command.envs(extension_command.env.unwrap_or_default());
     command.env("ACP_EXTENSION_AGENT_PORT", endpoint.path());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
     let mut child = Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())
-        .with_context(|| format!("{id}: cannot start {}", entry.command.display()))?;
+        .with_context(|| format!("{id}: cannot start {path}"))?;
     let stdin = child.stdin.take().context("no stdin")?;
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
@@ -352,7 +541,10 @@ fn launch(
     Ok(Pending {
         id,
         level,
-        child: OwnedChild(child),
+        process: Process {
+            _child: OwnedChild(child),
+            _installation_lease: installation_lease,
+        },
         stdin: stdin_tx,
         stdout: BufReader::new(stdout).lines().boxed(),
         endpoint,
@@ -366,7 +558,7 @@ struct Instance {
     id: String,
     level: Level,
     /// Killed when the instance is bypassed, or with the connection.
-    child: Option<OwnedChild>,
+    process: Option<Process>,
     /// Writers to the client port and the agent port.
     writers: [Option<mpsc::UnboundedSender<String>>; 2],
     /// Bytes sent to the writers and not written yet.
@@ -397,7 +589,7 @@ async fn connect_all(
                 Instance {
                     id: pending.id,
                     level: pending.level,
-                    child: Some(pending.child),
+                    process: Some(pending.process),
                     writers: [Some(pending.stdin), Some(connection.writer)],
                     queued: pending.queued,
                     stall_timeout: pending.stall_timeout,
@@ -524,7 +716,7 @@ impl Connection {
             return Vec::new();
         };
         instance.writers = [None, None];
-        instance.child = None;
+        instance.process = None;
         if instance.on_failure == AcpExtensionOnFailure::Close {
             self.closing = Some(format!("{} {reason}", instance.id));
             return Vec::new();
@@ -694,7 +886,7 @@ mod tests {
         let instance = Instance {
             id: "test".into(),
             level,
-            child: None,
+            process: None,
             writers: [Some(client_writer), Some(agent_writer)],
             queued: Arc::new(AtomicUsize::new(queued)),
             stall_timeout: STALL_TIMEOUT,
@@ -903,6 +1095,47 @@ mod tests {
         assert_eq!(
             edges.debug_log.trailing_stderr().as_deref(),
             Some("ACP extension missing did not start: connection closed")
+        );
+    }
+
+    #[test]
+    fn a_registry_extension_runs_only_at_its_installed_level_or_lower() {
+        use AcpExtensionLevel::*;
+        assert!(check_level("x", Read, Some(Act)).is_ok());
+        assert!(check_level("x", Act, Some(Act)).is_ok());
+        assert!(check_level("x", Intercept, Some(Act)).is_err());
+        assert!(check_level("x", Read, None).is_err());
+    }
+
+    #[test]
+    fn entries_are_registry_local_or_incomplete() {
+        let content: settings::SettingsContent = serde_json::from_value(json!({
+            "acp_extensions": [
+                { "registry": "trace", "level": "read" },
+                { "manifest": "/trace/acp-extension.json", "command": "trace" },
+                { "manifest": "/trace/acp-extension.json" },
+            ]
+        }))
+        .unwrap();
+        let sources: Vec<_> = AcpExtensionsSettings::from_settings(&content)
+            .0
+            .into_iter()
+            .map(|entry| entry.source)
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                AcpExtensionSource::Registry {
+                    id: "trace".into(),
+                    level: Some(AcpExtensionLevel::Read),
+                },
+                AcpExtensionSource::Local {
+                    manifest: "/trace/acp-extension.json".into(),
+                    command: "trace".into(),
+                    args: Vec::new(),
+                },
+                AcpExtensionSource::Incomplete,
+            ]
         );
     }
 }

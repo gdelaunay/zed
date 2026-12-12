@@ -9102,7 +9102,7 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 9] {
+    fn general_section() -> [SettingsPageItem; 10] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -9274,6 +9274,25 @@ fn ai_page(cx: &App) -> SettingsPage {
                 in_json: false,
                 files: USER,
                 render: render_acp_extensions_page,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "ACP Registry URL",
+                description: "The registry that lists the agents and ACP extensions to install.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("acp_registry_url"),
+                    pick: |settings_content| settings_content.acp_registry_url.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.acp_registry_url = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    placeholder: Some(
+                        "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
+                    ),
+                    ..Default::default()
+                })),
+                files: USER,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "MCP Servers".into(),

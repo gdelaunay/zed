@@ -11,8 +11,8 @@ use fs::{FileLock, FileLockKind, Fs, RemoveOptions, RenameOptions};
 use futures::StreamExt;
 use github_releases::AssetKind;
 use gpui::{
-    AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    TaskExt,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription,
+    Task, TaskExt,
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
@@ -29,7 +29,9 @@ use url::Url;
 use util::{ResultExt as _, debug_panic};
 
 use crate::ProjectEnvironment;
-use crate::agent_registry_store::{AgentRegistryStore, RegistryAgent, RegistryTargetConfig};
+use crate::agent_registry_store::{
+    AgentRegistryStore, RegistryAgent, RegistryExtension, RegistryTargetConfig,
+};
 
 use crate::worktree_store::WorktreeStore;
 
@@ -1122,6 +1124,60 @@ async fn github_release_asset_sha256(
         .find(|asset| asset.name == github_archive.asset_name)?;
     let digest = asset.digest.as_ref()?;
     Some(digest.trim_prefix("sha256:").to_string())
+}
+
+/// Installs an ACP extension from the registry if needed, like a registry agent, and returns
+/// the command that starts it. Extensions run where Zed runs, so the installation is local even
+/// in remote projects.
+pub fn install_registry_extension(
+    extension: &RegistryExtension,
+    env: HashMap<String, String>,
+    fs: Arc<dyn Fs>,
+    http_client: Arc<dyn HttpClient>,
+    managed_resources: Entity<ManagedResourceStore>,
+    project_environment: Entity<ProjectEnvironment>,
+    cx: &mut App,
+) -> Task<Result<ResolvedAgentServerCommand>> {
+    // Kept apart from the agents', which may share an id.
+    let installation_name = format!("extension-{}", extension.id());
+    let mut launcher: Box<dyn ExternalAgentServer> = match &extension.distribution {
+        RegistryAgent::Binary(binary) => {
+            if !binary.supports_current_platform {
+                return Task::ready(Err(anyhow::anyhow!(
+                    "ACP extension {} has no binary for this platform",
+                    extension.id()
+                )));
+            }
+            Box::new(LocalRegistryArchiveAgent {
+                fs,
+                http_client,
+                managed_resources,
+                registry_id: Arc::from(installation_name.as_str()),
+                project_environment,
+                installation_dir: paths::external_agents_dir()
+                    .join("registry")
+                    .join(sanitize_path_component(&installation_name)),
+                version: binary.metadata.version.clone(),
+                targets: binary.targets.clone(),
+                env,
+                new_version_available_tx: None,
+                loading_status_tx: None,
+            })
+        }
+        RegistryAgent::Npx(npx) => Box::new(LocalRegistryNpxAgent {
+            fs,
+            managed_resources,
+            project_environment,
+            registry_id: Arc::from(installation_name.as_str()),
+            version: npx.metadata.version.clone(),
+            package: npx.package.clone(),
+            args: npx.args.clone(),
+            distribution_env: npx.env.clone(),
+            settings_env: env,
+            new_version_available_tx: None,
+        }),
+    };
+    launcher.get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
 }
 
 fn sanitize_path_component(input: &str) -> String {

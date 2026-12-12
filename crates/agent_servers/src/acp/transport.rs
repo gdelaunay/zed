@@ -134,7 +134,14 @@ pub(super) fn spawn_stdio(
         incoming,
         outgoing,
         thread_events: extension_events,
-    } = extensions::wrap(incoming, outgoing, local_root, debug_log.clone(), cx);
+    } = extensions::wrap(
+        incoming,
+        outgoing,
+        local_root,
+        project.downgrade(),
+        debug_log.clone(),
+        cx,
+    );
     let incoming = incoming
         .inspect({
             let debug_log = debug_log.clone();

@@ -554,8 +554,10 @@ mod tests {
 
         update_settings(cx, |settings| {
             settings.acp_extensions = Some(vec![settings::AcpExtensionSettingsContent {
-                manifest: "/extension/acp-extension.json".into(),
-                command: "/extension/run".into(),
+                registry: None,
+                level: None,
+                manifest: Some("/extension/acp-extension.json".into()),
+                command: Some("/extension/run".into()),
                 args: Vec::new(),
                 env: Default::default(),
                 enabled: None,
