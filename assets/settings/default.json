@@ -3046,7 +3046,7 @@
   // Configures agent servers available in the agent panel.
   "agent_servers": {},
   // ACP extensions applied to every external agent, in order. Each entry:
-  // { "manifest": "/path/to/acp-extension.json", "command": "/path/to/extension", "args": [], "env": {}, "enabled": true, "stall_timeout": 30 }
+  // { "manifest": "/path/to/acp-extension.json", "command": "/path/to/extension", "args": [], "env": {}, "enabled": true, "stall_timeout": 30, "on_failure": "bypass" }
   "acp_extensions": [],
   "debugger": {
     "stepping_granularity": "line",

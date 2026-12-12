@@ -560,6 +560,7 @@ mod tests {
                 env: Default::default(),
                 enabled: None,
                 stall_timeout: None,
+                on_failure: None,
             }]);
         });
         store.read_with(cx, |store, _| {

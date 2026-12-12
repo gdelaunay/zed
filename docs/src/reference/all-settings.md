@@ -7217,8 +7217,9 @@ Each extension declares its ID and level in a manifest file. A `read` extension 
 - `env`: Environment variables for the command. Default: `{}`
 - `enabled`: Whether the extension runs. Default: `true`
 - `stall_timeout`: Seconds an intercepting extension may hold a message without output before it is bypassed. Default: `30`, minimum: `1`
+- `on_failure`: What happens when the extension fails: `bypass`, the agent goes on without it, or `close`, the connection closes. Default: `bypass`
 
-An extension that fails to start, exits, stalls, or falls behind is bypassed: the agent keeps working without it, and the thread shows a warning.
+An extension that fails to start, exits, stalls, or falls behind is bypassed: the agent keeps working without it, and the thread shows a warning. With `"on_failure": "close"`, the connection closes instead, and the thread shows the agent as stopped, with the reason.
 Changes apply to new connections: open threads offer to reconnect.
 This setting is user-only: project settings cannot add extensions.
 In remote projects, extensions run on your machine, not on the remote host.

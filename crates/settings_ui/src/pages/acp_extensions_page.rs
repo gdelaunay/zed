@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{ReadGlobal as _, ScrollHandle, prelude::*};
-use settings::{SettingsStore, update_settings_file};
+use settings::{AcpExtensionOnFailure, SettingsStore, update_settings_file};
 use ui::{
     AiSettingItem, AiSettingItemSource, AiSettingItemStatus, Divider, Switch, ToggleState, Tooltip,
     prelude::*,
@@ -12,6 +12,7 @@ use crate::SettingsWindow;
 struct ExtensionRow {
     manifest: PathBuf,
     enabled: bool,
+    closes_on_failure: bool,
 }
 
 /// The extension's folder name: rendering must not read the manifest from disk.
@@ -58,9 +59,11 @@ pub(crate) fn render_acp_extensions_page(
         .overflow_y_scroll()
         .child(Label::new("ACP Extensions"))
         .child(
-            Label::new("Programs that observe, act on, or intercept every external agent's ACP traffic.")
-                .size(LabelSize::Small)
-                .color(Color::Muted),
+            Label::new(
+                "Programs that observe, act on, or intercept every external agent's ACP traffic.",
+            )
+            .size(LabelSize::Small)
+            .color(Color::Muted),
         )
         .child(list)
         .into_any_element()
@@ -75,6 +78,7 @@ fn collect_extensions(cx: &App) -> Vec<ExtensionRow> {
         .map(|entry| ExtensionRow {
             manifest: entry.manifest.clone(),
             enabled: entry.enabled.unwrap_or(true),
+            closes_on_failure: entry.on_failure == Some(AcpExtensionOnFailure::Close),
         })
         .collect()
 }
@@ -117,6 +121,39 @@ fn render_extension(extension: ExtensionRow) -> impl IntoElement {
         }
     });
 
+    let on_failure_button = IconButton::new(
+        SharedString::from(format!("on-failure-{element_id}")),
+        IconName::Lock,
+    )
+    .icon_size(IconSize::Small)
+    .size(ButtonSize::Medium)
+    .toggle_state(extension.closes_on_failure)
+    .selected_icon_color(Color::Accent)
+    .tab_index(0isize)
+    .tooltip(Tooltip::text(if extension.closes_on_failure {
+        "The connection closes if this extension fails"
+    } else {
+        "The agent goes on without this extension if it fails"
+    }))
+    .on_click({
+        let manifest = extension.manifest.clone();
+        let on_failure = if extension.closes_on_failure {
+            AcpExtensionOnFailure::Bypass
+        } else {
+            AcpExtensionOnFailure::Close
+        };
+        move |_, _, cx| {
+            let manifest = manifest.clone();
+            update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
+                for entry in settings.acp_extensions.iter_mut().flatten() {
+                    if entry.manifest == manifest {
+                        entry.on_failure = Some(on_failure);
+                    }
+                }
+            });
+        }
+    });
+
     let remove_button = IconButton::new(
         SharedString::from(format!("remove-{element_id}")),
         IconName::Trash,
@@ -149,6 +186,7 @@ fn render_extension(extension: ExtensionRow) -> impl IntoElement {
             .size(IconSize::Small)
             .color(Color::Muted),
     )
+    .action(on_failure_button)
     .action(enabled_switch)
     .action(remove_button)
 }

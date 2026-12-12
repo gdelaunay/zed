@@ -26,7 +26,7 @@ use gpui::{AsyncApp, BackgroundExecutor, Task};
 use router::{Level, Output, Port, Router};
 use serde::Deserialize;
 use serde_json::Value;
-use settings::{RegisterSetting, Settings};
+use settings::{AcpExtensionOnFailure, RegisterSetting, Settings};
 use std::{
     cell::RefCell,
     io,
@@ -61,6 +61,7 @@ pub struct AcpExtensionSettings {
     pub env: HashMap<String, String>,
     pub enabled: bool,
     pub stall_timeout: Duration,
+    pub on_failure: AcpExtensionOnFailure,
 }
 
 impl Settings for AcpExtensionsSettings {
@@ -81,6 +82,7 @@ impl Settings for AcpExtensionsSettings {
                     stall_timeout: entry
                         .stall_timeout
                         .map_or(STALL_TIMEOUT, |seconds| Duration::from_secs(seconds.max(1))),
+                    on_failure: entry.on_failure.unwrap_or_default(),
                 })
                 .collect(),
         )
@@ -174,7 +176,10 @@ pub(super) fn wrap(
                         Ok(instance) => pending.push(instance),
                         Err(error) => {
                             log::warn!("ACP extension not started: {error:#}");
-                            not_started.push(name(entry));
+                            not_started.push(NotStarted {
+                                name: name(entry),
+                                on_failure: entry.on_failure,
+                            });
                         }
                     }
                 }
@@ -186,6 +191,7 @@ pub(super) fn wrap(
                     client_lines: client_rx,
                     to_client,
                     thread_events: thread_events_tx,
+                    debug_log,
                 };
                 run(instances, not_started, edges, executor).await;
             }
@@ -279,6 +285,7 @@ struct Pending {
     endpoint: port::Endpoint,
     queued: Arc<AtomicUsize>,
     stall_timeout: Duration,
+    on_failure: AcpExtensionOnFailure,
 }
 
 fn launch(
@@ -351,6 +358,7 @@ fn launch(
         endpoint,
         queued,
         stall_timeout: entry.stall_timeout,
+        on_failure: entry.on_failure,
     })
 }
 
@@ -364,14 +372,21 @@ struct Instance {
     /// Bytes sent to the writers and not written yet.
     queued: Arc<AtomicUsize>,
     stall_timeout: Duration,
+    on_failure: AcpExtensionOnFailure,
+}
+
+/// An extension left out of the connection.
+struct NotStarted {
+    name: String,
+    on_failure: AcpExtensionOnFailure,
 }
 
 /// Waits for every instance to connect to its agent port, before the first message.
-/// Instances that do not connect in time are left out, and their ids returned.
+/// Instances that do not connect in time are left out, and returned.
 async fn connect_all(
     pending: Vec<Pending>,
     executor: &BackgroundExecutor,
-) -> (Vec<(Instance, Lines, Lines)>, Vec<String>) {
+) -> (Vec<(Instance, Lines, Lines)>, Vec<NotStarted>) {
     let connections = pending.into_iter().map(|pending| async move {
         let connection = pending
             .endpoint
@@ -386,13 +401,17 @@ async fn connect_all(
                     writers: [Some(pending.stdin), Some(connection.writer)],
                     queued: pending.queued,
                     stall_timeout: pending.stall_timeout,
+                    on_failure: pending.on_failure,
                 },
                 pending.stdout,
                 connection.lines,
             )),
             Err(error) => {
                 log::warn!("ACP extension {} not started: {error:#}", pending.id);
-                Err(pending.id)
+                Err(NotStarted {
+                    name: pending.id,
+                    on_failure: pending.on_failure,
+                })
             }
         }
     });
@@ -401,7 +420,7 @@ async fn connect_all(
     for connection in futures::future::join_all(connections).await {
         match connection {
             Ok(instance) => instances.push(instance),
-            Err(id) => not_connected.push(id),
+            Err(extension) => not_connected.push(extension),
         }
     }
     (instances, not_connected)
@@ -420,6 +439,7 @@ struct Edges {
     client_lines: mpsc::UnboundedReceiver<String>,
     to_client: mpsc::UnboundedSender<io::Result<String>>,
     thread_events: mpsc::UnboundedSender<ThreadEvent>,
+    debug_log: AcpDebugLog,
 }
 
 struct Connection {
@@ -429,6 +449,8 @@ struct Connection {
     /// `None` once the client is done: the agent's input is then closed.
     to_agent: Option<mpsc::UnboundedSender<String>>,
     thread_events: mpsc::UnboundedSender<ThreadEvent>,
+    /// Why the connection closes: an extension that closes it on failure failed.
+    closing: Option<String>,
 }
 
 impl Connection {
@@ -491,8 +513,9 @@ impl Connection {
         }
     }
 
-    /// Bypasses an instance, stops writing to it and kills it. Returns what the router emits
-    /// in its place: errors for the requests it held.
+    /// Stops writing to an instance and kills it, then closes the connection or bypasses the
+    /// instance, as its settings say. Returns what the router emits for a bypassed instance:
+    /// errors for the requests it held.
     fn fail(&mut self, index: usize, reason: &str, now: Instant) -> Vec<Output> {
         if !self.router.is_alive(index) {
             return Vec::new();
@@ -500,9 +523,13 @@ impl Connection {
         let Some(instance) = self.instances.get_mut(index) else {
             return Vec::new();
         };
-        log::warn!("ACP extension {} bypassed: {reason}", instance.id);
         instance.writers = [None, None];
         instance.child = None;
+        if instance.on_failure == AcpExtensionOnFailure::Close {
+            self.closing = Some(format!("{} {reason}", instance.id));
+            return Vec::new();
+        }
+        log::warn!("ACP extension {} bypassed: {reason}", instance.id);
         self.router.fail(index, now)
     }
 }
@@ -510,7 +537,7 @@ impl Connection {
 /// Routes the flow until the agent's output ends.
 async fn run(
     instances: Vec<(Instance, Lines, Lines)>,
-    not_started: Vec<String>,
+    not_started: Vec<NotStarted>,
     edges: Edges,
     executor: BackgroundExecutor,
 ) {
@@ -520,6 +547,7 @@ async fn run(
         mut client_lines,
         to_client,
         thread_events,
+        debug_log,
     } = edges;
 
     // Each port yields its lines, then `None` once closed. The output of `read` instances is
@@ -566,8 +594,12 @@ async fn run(
             .map(|instance| (instance.id.clone(), instance.level, instance.stall_timeout))
             .collect(),
     );
-    for id in not_started {
-        router.not_started(id);
+    let closing = not_started
+        .iter()
+        .find(|extension| extension.on_failure == AcpExtensionOnFailure::Close)
+        .map(|extension| format!("{} did not start", extension.name));
+    for extension in not_started {
+        router.not_started(extension.name);
     }
     let mut connection = Connection {
         router,
@@ -575,9 +607,10 @@ async fn run(
         to_client,
         to_agent: Some(to_agent),
         thread_events,
+        closing,
     };
     let mut agent_lines = agent_lines.fuse();
-    loop {
+    while connection.closing.is_none() {
         let now = executor.now();
         let outputs = futures::select_biased! {
             line = agent_lines.next() => match line {
@@ -611,6 +644,13 @@ async fn run(
             },
         };
         connection.dispatch(outputs, now);
+    }
+    // Returning closes both ends: the agent's input, which stops it, and the client's input.
+    // The reason goes where Zed reports an agent's exit: its trailing stderr.
+    if let Some(reason) = connection.closing {
+        let message = format!("ACP extension {reason}: connection closed");
+        log::error!("{message}");
+        debug_log.record_line(AcpDebugMessageDirection::Stderr, &message);
     }
 }
 
@@ -658,6 +698,7 @@ mod tests {
             writers: [Some(client_writer), Some(agent_writer)],
             queued: Arc::new(AtomicUsize::new(queued)),
             stall_timeout: STALL_TIMEOUT,
+            on_failure: AcpExtensionOnFailure::Bypass,
         };
         (
             (instance, client_lines.boxed(), agent_lines.boxed()),
@@ -677,12 +718,13 @@ mod tests {
         agent: mpsc::UnboundedSender<io::Result<String>>,
         agent_in: mpsc::UnboundedReceiver<String>,
         thread_events: mpsc::UnboundedReceiver<ThreadEvent>,
+        debug_log: AcpDebugLog,
         _routing: Task<()>,
     }
 
     fn connect(
         instances: Vec<(Instance, Lines, Lines)>,
-        not_started: Vec<String>,
+        not_started: Vec<NotStarted>,
         cx: &TestAppContext,
     ) -> TestEdges {
         let executor = cx.executor();
@@ -692,12 +734,14 @@ mod tests {
         let (client, client_lines) = mpsc::unbounded();
         let (to_client, from_router) = mpsc::unbounded();
         let (thread_events_tx, thread_events) = mpsc::unbounded();
+        let debug_log = AcpDebugLog::default();
         let edges = Edges {
             agent_lines: agent_lines.boxed(),
             agent_sink: Box::pin(agent_sink),
             client_lines,
             to_client,
             thread_events: thread_events_tx,
+            debug_log: debug_log.clone(),
         };
         TestEdges {
             client,
@@ -705,6 +749,7 @@ mod tests {
             agent,
             agent_in,
             thread_events,
+            debug_log,
             _routing: executor.spawn(run(instances, not_started, edges, executor.clone())),
         }
     }
@@ -808,7 +853,11 @@ mod tests {
 
     #[gpui::test]
     async fn extensions_that_never_started_are_reported(cx: &mut TestAppContext) {
-        let mut edges = connect(Vec::new(), vec!["missing".into()], cx);
+        let missing = NotStarted {
+            name: "missing".into(),
+            on_failure: AcpExtensionOnFailure::Bypass,
+        };
+        let mut edges = connect(Vec::new(), vec![missing], cx);
 
         edges.client.unbounded_send(prompt(1)).unwrap();
         assert_eq!(edges.agent_in.next().await, Some(prompt(1)));
@@ -817,5 +866,43 @@ mod tests {
             panic!("expected a bypass");
         };
         assert_eq!(extensions, vec!["missing".to_string()]);
+    }
+
+    #[gpui::test]
+    async fn an_instance_that_closes_on_failure_closes_the_connection_when_it_exits(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut instance, fake) = fake_instance(Level::Intercept, 0);
+        instance.0.on_failure = AcpExtensionOnFailure::Close;
+        let mut edges = connect(vec![instance], Vec::new(), cx);
+
+        edges.client.unbounded_send(request(1)).unwrap();
+        drop(fake);
+        assert!(edges.from_router.next().await.is_none());
+        assert_eq!(edges.agent_in.next().await, None);
+        assert_eq!(
+            edges.debug_log.trailing_stderr().as_deref(),
+            Some("ACP extension test exited: connection closed")
+        );
+    }
+
+    #[gpui::test]
+    async fn an_extension_that_closes_on_failure_closes_the_connection_when_it_never_starts(
+        cx: &mut TestAppContext,
+    ) {
+        let (instance, _fake) = fake_instance(Level::Read, 0);
+        let missing = NotStarted {
+            name: "missing".into(),
+            on_failure: AcpExtensionOnFailure::Close,
+        };
+        let mut edges = connect(vec![instance], vec![missing], cx);
+
+        edges.client.unbounded_send(request(1)).ok();
+        assert!(edges.from_router.next().await.is_none());
+        assert_eq!(edges.agent_in.next().await, None);
+        assert_eq!(
+            edges.debug_log.trailing_stderr().as_deref(),
+            Some("ACP extension missing did not start: connection closed")
+        );
     }
 }

@@ -811,6 +811,23 @@ pub struct AcpExtensionSettingsContent {
     ///
     /// Default: 30
     pub stall_timeout: Option<u64>,
+    /// What happens when the extension fails to start, exits, stalls or falls behind.
+    ///
+    /// Default: bypass
+    pub on_failure: Option<AcpExtensionOnFailure>,
+}
+
+/// What happens when an ACP extension fails.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpExtensionOnFailure {
+    /// The agent goes on without the extension.
+    #[default]
+    Bypass,
+    /// The connection closes.
+    Close,
 }
 
 #[with_fallible_options]
