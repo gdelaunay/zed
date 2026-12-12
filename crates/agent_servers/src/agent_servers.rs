@@ -24,8 +24,9 @@ pub use acp::test_support::{
 };
 pub use acp::{
     AcpConnection, AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection,
-    AcpExtensionsSettings, AcpV2Connection, DecodedTerminalNotification, DecodedTerminalUpdate,
-    GEMINI_TERMINAL_AUTH_METHOD_ID, v2_terminal_client_builder,
+    AcpExtensionSource, AcpExtensionsSettings, AcpV2Connection, DecodedTerminalNotification,
+    DecodedTerminalUpdate, GEMINI_TERMINAL_AUTH_METHOD_ID, install_acp_extension,
+    v2_terminal_client_builder,
 };
 
 pub struct AgentServerDelegate {

@@ -23,10 +23,13 @@ use futures::{
     io::BufReader,
     stream::BoxStream,
 };
-use gpui::{AppContext as _, AsyncApp, BackgroundExecutor, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, Task, WeakEntity};
 use project::{
     AgentRegistryStore, Project, ProjectEnvironment, RegistryExtension,
-    agent_server_store::{AgentInstallationLease, AgentServerCommand, install_registry_extension},
+    agent_server_store::{
+        AgentInstallationLease, AgentServerCommand, ResolvedAgentServerCommand,
+        install_registry_extension,
+    },
 };
 use router::{Level, Output, Port, Router};
 use serde::Deserialize;
@@ -166,27 +169,7 @@ async fn install(
     check_level(id, extension.level, *installed_level)?;
     let resolved = project
         .update(cx, |project, cx| {
-            let managed_resources = project
-                .managed_resources()
-                .cloned()
-                .context("registry extensions cannot be installed in shared projects")?;
-            // In a remote project, the project's environment is the remote host's.
-            let environment = if project.is_local() {
-                project.environment().clone()
-            } else {
-                cx.new(|cx| {
-                    ProjectEnvironment::new(None, WeakEntity::new_invalid(), None, false, cx)
-                })
-            };
-            anyhow::Ok(install_registry_extension(
-                &extension,
-                entry.env.clone(),
-                project.fs().clone(),
-                cx.http_client(),
-                managed_resources,
-                environment,
-                cx,
-            ))
+            install_acp_extension(&extension, entry.env.clone(), project, cx)
         })??
         .await?;
     Ok(Some(Installed {
@@ -194,6 +177,35 @@ async fn install(
         command: resolved.command,
         installation_lease: resolved.installation_lease,
     }))
+}
+
+/// Installs a registry extension on this machine, whatever the project: extensions run where
+/// Zed runs.
+pub fn install_acp_extension(
+    extension: &RegistryExtension,
+    env: HashMap<String, String>,
+    project: &Project,
+    cx: &mut App,
+) -> Result<Task<Result<ResolvedAgentServerCommand>>> {
+    let managed_resources = project
+        .managed_resources()
+        .cloned()
+        .context("registry extensions cannot be installed in shared projects")?;
+    // In a remote project, the project's environment is the remote host's.
+    let environment = if project.is_local() {
+        project.environment().clone()
+    } else {
+        cx.new(|cx| ProjectEnvironment::new(None, WeakEntity::new_invalid(), None, false, cx))
+    };
+    Ok(install_registry_extension(
+        extension,
+        env,
+        project.fs().clone(),
+        cx.http_client(),
+        managed_resources,
+        environment,
+        cx,
+    ))
 }
 
 /// A registry extension runs only at the level it was installed with, or a lower one.

@@ -1,26 +1,36 @@
 use std::ops::Range;
 
+use agent_servers::{AcpExtensionSource, AcpExtensionsSettings, install_acp_extension};
 use client::zed_urls;
 use collections::HashMap;
 use editor::{Editor, EditorElement, EditorStyle};
 use fs::Fs;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, Focusable, KeyContext, ParentElement, Render,
-    RenderOnce, SharedString, Styled, TextStyle, UniformListScrollHandle, Window, point,
-    uniform_list,
+    RenderOnce, SharedString, Styled, TextStyle, UniformListScrollHandle, WeakEntity, Window,
+    point, uniform_list,
 };
 use project::agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings};
-use project::{AgentRegistryStore, RegistryAgent};
-use settings::{Settings, SettingsStore, update_settings_file};
+use project::{AgentRegistryStore, Project, RegistryAgent, RegistryExtension};
+use settings::{
+    AcpExtensionLevel, AcpExtensionSettingsContent, Settings, SettingsStore, update_settings_file,
+};
 use theme_settings::ThemeSettings;
 use ui::{
-    ButtonStyle, ScrollableHandle, ToggleButtonGroup, ToggleButtonGroupSize,
+    ButtonStyle, Chip, ScrollableHandle, Switch, ToggleButtonGroup, ToggleButtonGroupSize,
     ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
 };
 use workspace::{
     Workspace,
     item::{Item, ItemEvent},
 };
+
+/// What the page lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistryKind {
+    Agents,
+    Extensions,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegistryFilter {
@@ -34,6 +44,20 @@ enum RegistryInstallStatus {
     NotInstalled,
     InstalledRegistry,
     InstalledCustom,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InstalledExtension {
+    enabled: bool,
+    /// The level it was installed with.
+    level: Option<AcpExtensionLevel>,
+}
+
+/// An extension being installed from this page, until it is ready to run.
+#[derive(Clone, Debug)]
+enum ExtensionInstallation {
+    Installing,
+    Failed(SharedString),
 }
 
 #[derive(IntoElement)]
@@ -75,26 +99,34 @@ impl RenderOnce for AgentRegistryCard {
 
 pub struct AgentRegistryPage {
     registry_store: Entity<AgentRegistryStore>,
+    project: WeakEntity<Project>,
     list: UniformListScrollHandle,
     registry_agents: Vec<RegistryAgent>,
+    registry_extensions: Vec<RegistryExtension>,
+    /// Indices into the agents or the extensions, depending on `kind`.
     filtered_registry_indices: Vec<usize>,
     installed_statuses: HashMap<String, RegistryInstallStatus>,
+    /// Registry extensions in the settings, by id.
+    installed_extensions: HashMap<String, InstalledExtension>,
+    extension_installations: HashMap<String, ExtensionInstallation>,
     query_editor: Entity<Editor>,
+    kind: RegistryKind,
     filter: RegistryFilter,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl AgentRegistryPage {
     pub fn new(
-        _workspace: &Workspace,
+        workspace: &Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
+        let project = workspace.project().downgrade();
         cx.new(|cx| {
             let registry_store = AgentRegistryStore::global(cx);
             let query_editor = cx.new(|cx| {
                 let mut input = Editor::single_line(window, cx);
-                input.set_placeholder_text("Search agents...", window, cx);
+                input.set_placeholder_text("Search...", window, cx);
                 input
             });
             cx.subscribe(&query_editor, Self::on_query_change).detach();
@@ -109,11 +141,16 @@ impl AgentRegistryPage {
 
             let mut this = Self {
                 registry_store,
+                project,
                 list: UniformListScrollHandle::new(),
                 registry_agents: Vec::new(),
+                registry_extensions: Vec::new(),
                 filtered_registry_indices: Vec::new(),
                 installed_statuses: HashMap::default(),
+                installed_extensions: HashMap::default(),
+                extension_installations: HashMap::default(),
                 query_editor,
+                kind: RegistryKind::Agents,
                 filter: RegistryFilter::All,
                 _subscriptions: subscriptions,
             };
@@ -127,19 +164,12 @@ impl AgentRegistryPage {
     }
 
     fn reload_registry_agents(&mut self, cx: &mut Context<Self>) {
-        self.registry_agents = self.registry_store.read(cx).agents().to_vec();
-        self.registry_agents.sort_by(|left, right| {
-            left.name()
-                .as_ref()
-                .to_lowercase()
-                .cmp(&right.name().as_ref().to_lowercase())
-                .then_with(|| {
-                    left.id()
-                        .as_ref()
-                        .to_lowercase()
-                        .cmp(&right.id().as_ref().to_lowercase())
-                })
-        });
+        let registry = self.registry_store.read(cx);
+        self.registry_agents = registry.agents().to_vec();
+        self.registry_extensions = registry.extensions().to_vec();
+        self.registry_agents.sort_by(compare_by_name);
+        self.registry_extensions
+            .sort_by(|left, right| compare_by_name(&left.distribution, &right.distribution));
         self.filter_registry_agents(cx);
     }
 
@@ -157,6 +187,21 @@ impl AgentRegistryPage {
             };
             self.installed_statuses.insert(id.clone(), status);
         }
+
+        self.installed_extensions = AcpExtensionsSettings::get_global(cx)
+            .0
+            .iter()
+            .filter_map(|entry| match &entry.source {
+                AcpExtensionSource::Registry { id, level } => Some((
+                    id.clone(),
+                    InstalledExtension {
+                        enabled: entry.enabled,
+                        level: *level,
+                    },
+                )),
+                AcpExtensionSource::Local { .. } | AcpExtensionSource::Incomplete => None,
+            })
+            .collect();
     }
 
     fn install_status(&self, id: &str) -> RegistryInstallStatus {
@@ -179,40 +224,48 @@ impl AgentRegistryPage {
         self.refresh_installed_statuses(cx);
         let search = self.search_query(cx).map(|search| search.to_lowercase());
         let filter = self.filter;
-        let installed_statuses = self.installed_statuses.clone();
 
-        let filtered_indices = self
-            .registry_agents
-            .iter()
+        let entries: Vec<(&RegistryAgent, bool)> = match self.kind {
+            RegistryKind::Agents => self
+                .registry_agents
+                .iter()
+                .map(|agent| {
+                    let installed = self.install_status(agent.id().as_ref())
+                        != RegistryInstallStatus::NotInstalled;
+                    (agent, installed)
+                })
+                .collect(),
+            RegistryKind::Extensions => self
+                .registry_extensions
+                .iter()
+                .map(|extension| {
+                    let installed = self
+                        .installed_extensions
+                        .contains_key(extension.id().as_ref());
+                    (&extension.distribution, installed)
+                })
+                .collect(),
+        };
+
+        self.filtered_registry_indices = entries
+            .into_iter()
             .enumerate()
-            .filter(|(_, agent)| {
+            .filter(|(_, (agent, installed))| {
                 let matches_search = search.as_ref().is_none_or(|query| {
                     let query = query.as_str();
                     agent.id().as_ref().to_lowercase().contains(query)
                         || agent.name().as_ref().to_lowercase().contains(query)
                         || agent.description().as_ref().to_lowercase().contains(query)
                 });
-
-                let install_status = installed_statuses
-                    .get(agent.id().as_ref())
-                    .copied()
-                    .unwrap_or(RegistryInstallStatus::NotInstalled);
                 let matches_filter = match filter {
                     RegistryFilter::All => true,
-                    RegistryFilter::Installed => {
-                        install_status != RegistryInstallStatus::NotInstalled
-                    }
-                    RegistryFilter::NotInstalled => {
-                        install_status == RegistryInstallStatus::NotInstalled
-                    }
+                    RegistryFilter::Installed => *installed,
+                    RegistryFilter::NotInstalled => !*installed,
                 };
-
                 matches_search && matches_filter
             })
             .map(|(index, _)| index)
             .collect();
-
-        self.filtered_registry_indices = filtered_indices;
 
         cx.notify();
     }
@@ -290,34 +343,27 @@ impl AgentRegistryPage {
         let registry_store = self.registry_store.read(cx);
         let is_fetching = registry_store.is_fetching();
         let fetch_error = registry_store.fetch_error();
+        let noun = match self.kind {
+            RegistryKind::Agents => "agents",
+            RegistryKind::Extensions => "extensions",
+        };
 
-        let message = if is_fetching {
-            "Loading registry..."
+        let message: SharedString = if is_fetching {
+            "Loading registry...".into()
         } else if fetch_error.is_some() {
-            "Failed to load the agent registry. Please check your connection and try again."
+            "Failed to load the ACP registry. Please check your connection and try again.".into()
         } else {
-            match self.filter {
-                RegistryFilter::All => {
-                    if has_search {
-                        "No agents match your search."
-                    } else {
-                        "No agents available."
-                    }
-                }
-                RegistryFilter::Installed => {
-                    if has_search {
-                        "No installed agents match your search."
-                    } else {
-                        "No installed agents."
-                    }
-                }
-                RegistryFilter::NotInstalled => {
-                    if has_search {
-                        "No uninstalled agents match your search."
-                    } else {
-                        "No uninstalled agents."
-                    }
-                }
+            let qualifier = match self.filter {
+                RegistryFilter::All => "",
+                RegistryFilter::Installed => "installed ",
+                RegistryFilter::NotInstalled => "uninstalled ",
+            };
+            if has_search {
+                format!("No {qualifier}{noun} match your search.").into()
+            } else if self.filter == RegistryFilter::All {
+                format!("No {noun} available.").into()
+            } else {
+                format!("No {qualifier}{noun}.").into()
             }
         };
 
@@ -369,13 +415,19 @@ impl AgentRegistryPage {
     ) -> Vec<AgentRegistryCard> {
         range
             .map(|index| {
-                let Some(agent_index) = self.filtered_registry_indices.get(index).copied() else {
+                let Some(entry_index) = self.filtered_registry_indices.get(index).copied() else {
                     return self.render_missing_agent();
                 };
-                let Some(agent) = self.registry_agents.get(agent_index) else {
-                    return self.render_missing_agent();
-                };
-                self.render_registry_agent(agent, cx)
+                match self.kind {
+                    RegistryKind::Agents => match self.registry_agents.get(entry_index) {
+                        Some(agent) => self.render_registry_agent(agent, cx),
+                        None => self.render_missing_agent(),
+                    },
+                    RegistryKind::Extensions => match self.registry_extensions.get(entry_index) {
+                        Some(extension) => self.render_registry_extension(extension, cx),
+                        None => self.render_missing_agent(),
+                    },
+                }
             })
             .collect()
     }
@@ -394,120 +446,193 @@ impl AgentRegistryPage {
         cx: &mut Context<Self>,
     ) -> AgentRegistryCard {
         let install_status = self.install_status(agent.id().as_ref());
-        let supports_current_platform = agent.supports_current_platform();
-
-        let icon = match agent.icon_path() {
-            Some(icon_path) => Icon::from_external_svg(icon_path.clone()),
-            None => Icon::new(IconName::Sparkle),
-        }
-        .size(IconSize::Medium)
-        .color(Color::Muted);
-
         let install_button =
-            self.install_button(agent, install_status, supports_current_platform, cx);
+            self.install_button(agent, install_status, agent.supports_current_platform(), cx);
+        render_card(agent, None, install_button.into_any_element(), None)
+    }
 
-        let repository_button = agent.repository().map(|repository| {
-            let repository_for_tooltip = repository.clone();
-            let repository_for_click = repository.to_string();
+    fn render_registry_extension(
+        &self,
+        extension: &RegistryExtension,
+        cx: &mut Context<Self>,
+    ) -> AgentRegistryCard {
+        let id = extension.id().to_string();
+        let installation = self.extension_installations.get(&id).cloned();
+        let installed = self.installed_extensions.get(&id).copied();
+        // The registry now declares a higher level than the extension was installed with.
+        let needs_consent = installed
+            .is_some_and(|installed| installed.level.is_none_or(|level| extension.level > level));
+        let button_id = SharedString::from(format!("install-extension-{id}"));
 
-            IconButton::new(
-                SharedString::from(format!("agent-repo-{}", agent.id())),
-                IconName::Github,
-            )
-            .icon_size(IconSize::Small)
-            .tooltip(move |_, cx| {
-                Tooltip::with_meta(
-                    "Visit Agent Repository",
-                    None,
-                    repository_for_tooltip.clone(),
-                    cx,
+        let actions = match (&installation, installed) {
+            (Some(ExtensionInstallation::Installing), _) => Button::new(button_id, "Installing…")
+                .style(ButtonStyle::OutlinedGhost)
+                .disabled(true)
+                .into_any_element(),
+            _ if !extension.distribution.supports_current_platform() => {
+                Button::new(button_id, "Unavailable")
+                    .style(ButtonStyle::OutlinedGhost)
+                    .disabled(true)
+                    .into_any_element()
+            }
+            (_, None) => Button::new(button_id, "Install")
+                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                .start_icon(
+                    Icon::new(IconName::Download)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
                 )
-            })
-            .on_click(move |_, _, cx| {
-                cx.open_url(&repository_for_click);
-            })
-        });
-
-        let website_button = agent.website().map(|website| {
-            let website = website.clone();
-            let website_for_click = website.clone();
-            IconButton::new(
-                SharedString::from(format!("agent-website-{}", agent.id())),
-                IconName::Link,
-            )
-            .icon_size(IconSize::Small)
-            .tooltip(move |_, cx| {
-                Tooltip::with_meta("Visit Agent Website", None, website.clone(), cx)
-            })
-            .on_click(move |_, _, cx| {
-                cx.open_url(&website_for_click);
-            })
-        });
-
-        let license_button = agent.license_url().map(|license_url| {
-            let license_url = license_url.clone();
-            let license_url_for_click = license_url.clone();
-            IconButton::new(
-                SharedString::from(format!("agent-license-{}", agent.id())),
-                IconName::FileTextOutlined,
-            )
-            .icon_size(IconSize::Small)
-            .tooltip(move |_, cx| {
-                Tooltip::with_meta(
-                    "View Agent License or Terms of Service",
-                    None,
-                    license_url.clone(),
-                    cx,
+                .on_click(cx.listener({
+                    let extension = extension.clone();
+                    move |this, _, _, cx| this.install_extension(extension.clone(), cx)
+                }))
+                .into_any_element(),
+            (_, Some(_)) if needs_consent => h_flex()
+                .gap_2()
+                .child(
+                    Button::new(
+                        SharedString::from(format!("allow-extension-{id}")),
+                        format!("Allow {}", level_name(extension.level)),
+                    )
+                    .style(ButtonStyle::Tinted(ui::TintColor::Warning))
+                    .on_click({
+                        let id = id.clone();
+                        let level = extension.level;
+                        move |_, _, cx| {
+                            let id = id.clone();
+                            update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+                                for entry in settings.acp_extensions.iter_mut().flatten() {
+                                    if entry.registry.as_deref() == Some(id.as_str()) {
+                                        entry.level = Some(level);
+                                    }
+                                }
+                            });
+                        }
+                    }),
                 )
-            })
-            .on_click(move |_, _, cx| {
-                cx.open_url(&license_url_for_click);
-            })
+                .child(remove_extension_button(button_id, id.clone(), cx))
+                .into_any_element(),
+            (Some(ExtensionInstallation::Failed(_)), Some(_)) => {
+                Button::new(button_id, "Retry Install")
+                    .style(ButtonStyle::Outlined)
+                    .on_click(cx.listener({
+                        let extension = extension.clone();
+                        move |this, _, _, cx| this.install_extension(extension.clone(), cx)
+                    }))
+                    .into_any_element()
+            }
+            (None, Some(InstalledExtension { enabled, .. })) => h_flex()
+                .gap_2()
+                .child(
+                    Switch::new(
+                        SharedString::from(format!("enable-extension-{id}")),
+                        enabled.into(),
+                    )
+                    .on_click({
+                        let id = id.clone();
+                        move |state, _, cx| {
+                            let id = id.clone();
+                            let enabled = state == &ToggleState::Selected;
+                            update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+                                for entry in settings.acp_extensions.iter_mut().flatten() {
+                                    if entry.registry.as_deref() == Some(id.as_str()) {
+                                        entry.enabled = Some(enabled);
+                                    }
+                                }
+                            });
+                        }
+                    }),
+                )
+                .child(remove_extension_button(button_id, id.clone(), cx))
+                .into_any_element(),
+        };
+
+        let notice = match installation {
+            Some(ExtensionInstallation::Failed(error)) => Some((error, Color::Error)),
+            _ if needs_consent => Some((
+                format!(
+                    "Now asks for the {} level: it does not run until you allow it.",
+                    level_name(extension.level)
+                )
+                .into(),
+                Color::Warning,
+            )),
+            _ => None,
+        };
+        let level = extension.level;
+        render_card(
+            &extension.distribution,
+            // Chip ids are their labels, which several extensions share: the tooltip needs its own.
+            Some(
+                div()
+                    .id(SharedString::from(format!("extension-level-{id}")))
+                    .tooltip(move |_, cx| Tooltip::simple(level_description(level), cx))
+                    .child(Chip::new(level_name(level)))
+                    .into_any_element(),
+            ),
+            actions,
+            notice,
+        )
+    }
+
+    /// Adds the extension to the settings and installs it now, rather than on its first run.
+    fn install_extension(&mut self, extension: RegistryExtension, cx: &mut Context<Self>) {
+        let id = extension.id().to_string();
+        update_settings_file(<dyn Fs>::global(cx), cx, {
+            let id = id.clone();
+            let level = extension.level;
+            move |settings, _| {
+                let extensions = settings.acp_extensions.get_or_insert_default();
+                if !extensions
+                    .iter()
+                    .any(|entry| entry.registry.as_deref() == Some(id.as_str()))
+                {
+                    extensions.push(AcpExtensionSettingsContent {
+                        registry: Some(id),
+                        level: Some(level),
+                        manifest: None,
+                        command: None,
+                        args: Vec::new(),
+                        env: Default::default(),
+                        enabled: None,
+                        stall_timeout: None,
+                        on_failure: None,
+                    });
+                }
+            }
         });
 
-        AgentRegistryCard::new()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(icon)
-                            .child(Headline::new(agent.name().clone()).size(HeadlineSize::Small))
-                            .child(Label::new(format!("v{}", agent.version())).color(Color::Muted))
-                            .when(!supports_current_platform, |this| {
-                                this.child(
-                                    Label::new("Not supported on this platform")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Warning),
-                                )
-                            }),
-                    )
-                    .child(install_button),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .justify_between()
-                    .child(
-                        Label::new(agent.description().clone())
-                            .size(LabelSize::Small)
-                            .truncate(),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Label::new(format!("ID: {}", agent.id()))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .truncate(),
-                            )
-                            .when_some(repository_button, |this, button| this.child(button))
-                            .when_some(website_button, |this, button| this.child(button))
-                            .when_some(license_button, |this, button| this.child(button)),
-                    ),
-            )
+        let installation = self
+            .project
+            .update(cx, |project, cx| {
+                install_acp_extension(&extension, HashMap::default(), project, cx)
+            })
+            .and_then(|installation| installation);
+        self.extension_installations
+            .insert(id.clone(), ExtensionInstallation::Installing);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = match installation {
+                Ok(installation) => installation.await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.extension_installations.remove(&id);
+                    }
+                    Err(error) => {
+                        log::warn!("ACP extension {id} not installed: {error:#}");
+                        this.extension_installations.insert(
+                            id,
+                            ExtensionInstallation::Failed(format!("{error:#}").into()),
+                        );
+                    }
+                }
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn install_button(
@@ -586,6 +711,184 @@ impl AgentRegistryPage {
                 .disabled(true),
         }
     }
+
+    fn select_kind(&mut self, kind: RegistryKind, cx: &mut Context<Self>) {
+        self.kind = kind;
+        self.filter_registry_agents(cx);
+        self.scroll_to_top(cx);
+    }
+
+    fn select_filter(&mut self, filter: RegistryFilter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.filter_registry_agents(cx);
+        self.scroll_to_top(cx);
+    }
+}
+
+fn compare_by_name(left: &RegistryAgent, right: &RegistryAgent) -> std::cmp::Ordering {
+    left.name()
+        .as_ref()
+        .to_lowercase()
+        .cmp(&right.name().as_ref().to_lowercase())
+        .then_with(|| {
+            left.id()
+                .as_ref()
+                .to_lowercase()
+                .cmp(&right.id().as_ref().to_lowercase())
+        })
+}
+
+fn level_name(level: AcpExtensionLevel) -> &'static str {
+    match level {
+        AcpExtensionLevel::Read => "read",
+        AcpExtensionLevel::Act => "act",
+        AcpExtensionLevel::Intercept => "intercept",
+    }
+}
+
+fn level_description(level: AcpExtensionLevel) -> &'static str {
+    match level {
+        AcpExtensionLevel::Read => {
+            "Sees the messages between Zed and the agent, and cannot change them."
+        }
+        AcpExtensionLevel::Act => {
+            "Sees the messages, sends its own to the agent, and can answer the agent's questions, such as tool permissions."
+        }
+        AcpExtensionLevel::Intercept => {
+            "Sits between Zed and the agent: it can change, hold, or answer any message."
+        }
+    }
+}
+
+fn remove_extension_button(button_id: SharedString, id: String, cx: &App) -> Button {
+    let fs = <dyn Fs>::global(cx);
+    Button::new(button_id, "Remove")
+        .style(ButtonStyle::OutlinedGhost)
+        .on_click(move |_, _, cx| {
+            let id = id.clone();
+            update_settings_file(fs.clone(), cx, move |settings, _| {
+                if let Some(extensions) = settings.acp_extensions.as_mut() {
+                    extensions.retain(|entry| entry.registry.as_deref() != Some(id.as_str()));
+                }
+            });
+        })
+}
+
+/// A registry entry: an agent, or an extension with its level as `badge`.
+fn render_card(
+    agent: &RegistryAgent,
+    badge: Option<AnyElement>,
+    actions: AnyElement,
+    notice: Option<(SharedString, Color)>,
+) -> AgentRegistryCard {
+    let supports_current_platform = agent.supports_current_platform();
+
+    let icon = match agent.icon_path() {
+        Some(icon_path) => Icon::from_external_svg(icon_path.clone()),
+        None => Icon::new(IconName::Sparkle),
+    }
+    .size(IconSize::Medium)
+    .color(Color::Muted);
+
+    let repository_button = agent.repository().map(|repository| {
+        let repository_for_tooltip = repository.clone();
+        let repository_for_click = repository.to_string();
+
+        IconButton::new(
+            SharedString::from(format!("agent-repo-{}", agent.id())),
+            IconName::Github,
+        )
+        .icon_size(IconSize::Small)
+        .tooltip(move |_, cx| {
+            Tooltip::with_meta("Visit Repository", None, repository_for_tooltip.clone(), cx)
+        })
+        .on_click(move |_, _, cx| {
+            cx.open_url(&repository_for_click);
+        })
+    });
+
+    let website_button = agent.website().map(|website| {
+        let website = website.clone();
+        let website_for_click = website.clone();
+        IconButton::new(
+            SharedString::from(format!("agent-website-{}", agent.id())),
+            IconName::Link,
+        )
+        .icon_size(IconSize::Small)
+        .tooltip(move |_, cx| Tooltip::with_meta("Visit Website", None, website.clone(), cx))
+        .on_click(move |_, _, cx| {
+            cx.open_url(&website_for_click);
+        })
+    });
+
+    let license_button = agent.license_url().map(|license_url| {
+        let license_url = license_url.clone();
+        let license_url_for_click = license_url.clone();
+        IconButton::new(
+            SharedString::from(format!("agent-license-{}", agent.id())),
+            IconName::FileTextOutlined,
+        )
+        .icon_size(IconSize::Small)
+        .tooltip(move |_, cx| {
+            Tooltip::with_meta(
+                "View License or Terms of Service",
+                None,
+                license_url.clone(),
+                cx,
+            )
+        })
+        .on_click(move |_, _, cx| {
+            cx.open_url(&license_url_for_click);
+        })
+    });
+
+    AgentRegistryCard::new()
+        .child(
+            h_flex()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(icon)
+                        .child(Headline::new(agent.name().clone()).size(HeadlineSize::Small))
+                        .child(Label::new(format!("v{}", agent.version())).color(Color::Muted))
+                        .when_some(badge, |this, badge| this.child(badge))
+                        .when(!supports_current_platform, |this| {
+                            this.child(
+                                Label::new("Not supported on this platform")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Warning),
+                            )
+                        }),
+                )
+                .child(actions),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .justify_between()
+                .child(
+                    Label::new(agent.description().clone())
+                        .size(LabelSize::Small)
+                        .truncate(),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Label::new(format!("ID: {}", agent.id()))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                        .when_some(repository_button, |this, button| this.child(button))
+                        .when_some(website_button, |this, button| this.child(button))
+                        .when_some(license_button, |this, button| this.child(button)),
+                ),
+        )
+        .when_some(notice, |this, (notice, color)| {
+            this.child(Label::new(notice).size(LabelSize::Small).color(color))
+        })
 }
 
 impl Render for AgentRegistryPage {
@@ -628,30 +931,60 @@ impl Render for AgentRegistryPage {
                             .child(
                                 div().child(
                                     ToggleButtonGroup::single_row(
+                                        "registry-kind-buttons",
+                                        [
+                                            ToggleButtonSimple::new(
+                                                "Agents",
+                                                cx.listener(|this, _event, _, cx| {
+                                                    this.select_kind(RegistryKind::Agents, cx);
+                                                }),
+                                            ),
+                                            ToggleButtonSimple::new(
+                                                "Extensions",
+                                                cx.listener(|this, _event, _, cx| {
+                                                    this.select_kind(RegistryKind::Extensions, cx);
+                                                }),
+                                            ),
+                                        ],
+                                    )
+                                    .style(ToggleButtonGroupStyle::Outlined)
+                                    .size(ToggleButtonGroupSize::Custom(rems_from_px(30_f32)))
+                                    .label_size(LabelSize::Default)
+                                    .auto_width()
+                                    .selected_index(match self.kind {
+                                        RegistryKind::Agents => 0,
+                                        RegistryKind::Extensions => 1,
+                                    })
+                                    .into_any_element(),
+                                ),
+                            )
+                            .child(
+                                div().child(
+                                    ToggleButtonGroup::single_row(
                                         "registry-filter-buttons",
                                         [
                                             ToggleButtonSimple::new(
                                                 "All",
                                                 cx.listener(|this, _event, _, cx| {
-                                                    this.filter = RegistryFilter::All;
-                                                    this.filter_registry_agents(cx);
-                                                    this.scroll_to_top(cx);
+                                                    this.select_filter(RegistryFilter::All, cx);
                                                 }),
                                             ),
                                             ToggleButtonSimple::new(
                                                 "Installed",
                                                 cx.listener(|this, _event, _, cx| {
-                                                    this.filter = RegistryFilter::Installed;
-                                                    this.filter_registry_agents(cx);
-                                                    this.scroll_to_top(cx);
+                                                    this.select_filter(
+                                                        RegistryFilter::Installed,
+                                                        cx,
+                                                    );
                                                 }),
                                             ),
                                             ToggleButtonSimple::new(
                                                 "Not Installed",
                                                 cx.listener(|this, _event, _, cx| {
-                                                    this.filter = RegistryFilter::NotInstalled;
-                                                    this.filter_registry_agents(cx);
-                                                    this.scroll_to_top(cx);
+                                                    this.select_filter(
+                                                        RegistryFilter::NotInstalled,
+                                                        cx,
+                                                    );
                                                 }),
                                             ),
                                         ],
