@@ -3051,7 +3051,7 @@
   // { "manifest": "/path/to/acp-extension.json", "command": "/path/to/extension", "args": [], "env": {}, "enabled": true, "stall_timeout": 30, "on_failure": "bypass" }
   "acp_extensions": [],
   // URL of the ACP registry, which lists agents and ACP extensions.
-  "acp_registry_url": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
+  "acp_registry_url": "https://github.com/gdelaunay/acp-registry/releases/latest/download/registry.json",
   "debugger": {
     "stepping_granularity": "line",
     "save_breakpoints": true,
