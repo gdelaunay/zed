@@ -143,6 +143,59 @@ impl From<AcpExtensionLevel> for Level {
     }
 }
 
+/// An extension that runs in the chain of intercepting extensions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterceptingAcpExtension {
+    pub source: AcpExtensionSource,
+    pub name: String,
+}
+
+/// The enabled intercepting extensions, in the order they are chained, client side first.
+pub fn intercepting_acp_extensions(cx: &App) -> Task<Vec<InterceptingAcpExtension>> {
+    let registry = AgentRegistryStore::try_global(cx);
+    let entries = AcpExtensionsSettings::get_global(cx)
+        .0
+        .iter()
+        .filter(|entry| entry.enabled)
+        .map(|entry| {
+            let declared = match &entry.source {
+                AcpExtensionSource::Registry { id, .. } => registry.as_ref().and_then(|store| {
+                    store
+                        .read(cx)
+                        .extensions()
+                        .iter()
+                        .find(|extension| extension.id().as_ref() == id)
+                        .map(|extension| extension.level)
+                }),
+                AcpExtensionSource::Local { .. } | AcpExtensionSource::Incomplete => None,
+            };
+            (entry.source.clone(), declared)
+        })
+        .collect::<Vec<_>>();
+    // Local extensions declare their level in their manifest, a file read.
+    cx.background_spawn(async move {
+        entries
+            .into_iter()
+            .filter_map(|(source, declared)| {
+                let (name, level) = match &source {
+                    AcpExtensionSource::Registry { id, level } => {
+                        let declared = declared?;
+                        check_level(id, declared, *level).ok()?;
+                        (id.clone(), declared)
+                    }
+                    AcpExtensionSource::Local { manifest, .. } => {
+                        let manifest = read_manifest(manifest).ok()?;
+                        (manifest.id, manifest.level)
+                    }
+                    AcpExtensionSource::Incomplete => return None,
+                };
+                (level == AcpExtensionLevel::Intercept)
+                    .then_some(InterceptingAcpExtension { source, name })
+            })
+            .collect()
+    })
+}
+
 /// A registry extension, installed and ready to start.
 struct Installed {
     level: AcpExtensionLevel,

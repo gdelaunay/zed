@@ -1,14 +1,17 @@
 use std::ops::Range;
 
-use agent_servers::{AcpExtensionSource, AcpExtensionsSettings, install_acp_extension};
+use agent_servers::{
+    AcpExtensionSource, AcpExtensionsSettings, InterceptingAcpExtension, install_acp_extension,
+    intercepting_acp_extensions,
+};
 use client::zed_urls;
 use collections::HashMap;
 use editor::{Editor, EditorElement, EditorStyle};
 use fs::Fs;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, Focusable, KeyContext, ParentElement, Render,
-    RenderOnce, SharedString, Styled, TextStyle, UniformListScrollHandle, WeakEntity, Window,
-    point, uniform_list,
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyContext, ParentElement, Render, RenderOnce, SharedString, Styled, Subscription, Task,
+    TextStyle, UniformListScrollHandle, WeakEntity, Window, point, uniform_list,
 };
 use project::agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings};
 use project::{AgentRegistryStore, Project, RegistryAgent, RegistryExtension};
@@ -17,11 +20,13 @@ use settings::{
 };
 use theme_settings::ThemeSettings;
 use ui::{
-    ButtonStyle, Chip, ScrollableHandle, Switch, ToggleButtonGroup, ToggleButtonGroupSize,
-    ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
+    ButtonStyle, Chip, ListItem, ListItemSpacing, Modal, ModalHeader, ScrollableHandle, Section,
+    Switch, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
+    Tooltip, WithScrollbar, prelude::*,
 };
+use util::ResultExt as _;
 use workspace::{
-    Workspace,
+    ModalView, Workspace,
     item::{Item, ItemEvent},
 };
 
@@ -100,6 +105,10 @@ impl RenderOnce for AgentRegistryCard {
 pub struct AgentRegistryPage {
     registry_store: Entity<AgentRegistryStore>,
     project: WeakEntity<Project>,
+    workspace: WeakEntity<Workspace>,
+    /// Their order matters from two on.
+    intercepting_extensions: Vec<InterceptingAcpExtension>,
+    intercepting_extensions_task: Task<()>,
     list: UniformListScrollHandle,
     registry_agents: Vec<RegistryAgent>,
     registry_extensions: Vec<RegistryExtension>,
@@ -122,6 +131,7 @@ impl AgentRegistryPage {
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
         let project = workspace.project().downgrade();
+        let workspace_handle = workspace.weak_handle();
         cx.new(|cx| {
             let registry_store = AgentRegistryStore::global(cx);
             let query_editor = cx.new(|cx| {
@@ -134,14 +144,19 @@ impl AgentRegistryPage {
             let mut subscriptions = Vec::new();
             subscriptions.push(cx.observe(&registry_store, |this, _, cx| {
                 this.reload_registry_agents(cx);
+                this.refresh_intercepting_extensions(cx);
             }));
             subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
                 this.filter_registry_agents(cx);
+                this.refresh_intercepting_extensions(cx);
             }));
 
             let mut this = Self {
                 registry_store,
                 project,
+                workspace: workspace_handle,
+                intercepting_extensions: Vec::new(),
+                intercepting_extensions_task: Task::ready(()),
                 list: UniformListScrollHandle::new(),
                 registry_agents: Vec::new(),
                 registry_extensions: Vec::new(),
@@ -156,6 +171,7 @@ impl AgentRegistryPage {
             };
 
             this.reload_registry_agents(cx);
+            this.refresh_intercepting_extensions(cx);
             this.registry_store
                 .update(cx, |store, cx| store.refresh(cx));
 
@@ -202,6 +218,29 @@ impl AgentRegistryPage {
                 AcpExtensionSource::Local { .. } | AcpExtensionSource::Incomplete => None,
             })
             .collect();
+    }
+
+    fn refresh_intercepting_extensions(&mut self, cx: &mut Context<Self>) {
+        let extensions = intercepting_acp_extensions(cx);
+        self.intercepting_extensions_task = cx.spawn(async move |this, cx| {
+            let extensions = extensions.await;
+            this.update(cx, |this, cx| {
+                if this.intercepting_extensions != extensions {
+                    this.intercepting_extensions = extensions;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+    }
+
+    fn open_extension_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |_, cx| ExtensionOrderModal::new(page, cx));
+            })
+            .log_err();
     }
 
     fn install_status(&self, id: &str) -> RegistryInstallStatus {
@@ -909,17 +948,34 @@ impl Render for AgentRegistryPage {
                             .justify_between()
                             .child(Headline::new("ACP Registry").size(HeadlineSize::Large))
                             .child(
-                                Button::new("learn-more", "Learn More")
-                                    .style(ButtonStyle::Outlined)
-                                    .size(ButtonSize::Medium)
-                                    .end_icon(
-                                        Icon::new(IconName::ArrowUpRight)
-                                            .size(IconSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        cx.open_url(&zed_urls::acp_registry_blog(cx))
-                                    }),
+                                h_flex()
+                                    .gap_2()
+                                    .when(self.intercepting_extensions.len() >= 2, |this| {
+                                        this.child(
+                                            Button::new("extension-order", "Extension Order")
+                                                .style(ButtonStyle::Outlined)
+                                                .size(ButtonSize::Medium)
+                                                .tooltip(Tooltip::text(
+                                                    "Order in which intercepting extensions see the messages",
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_extension_order(window, cx)
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("learn-more", "Learn More")
+                                            .style(ButtonStyle::Outlined)
+                                            .size(ButtonSize::Medium)
+                                            .end_icon(
+                                                Icon::new(IconName::ArrowUpRight)
+                                                    .size(IconSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                cx.open_url(&zed_urls::acp_registry_blog(cx))
+                                            }),
+                                    ),
                             ),
                     )
                     .child(
@@ -1022,6 +1078,239 @@ impl Render for AgentRegistryPage {
     }
 }
 
+/// Orders the intercepting extensions by moving their entries in the settings. With the keyboard,
+/// Enter picks the selected extension up, the arrows move it, and Enter puts it down.
+struct ExtensionOrderModal {
+    page: Entity<AgentRegistryPage>,
+    focus_handle: FocusHandle,
+    selected: usize,
+    moving: Option<AcpExtensionSource>,
+    _page_subscription: Subscription,
+}
+
+impl ExtensionOrderModal {
+    fn new(page: Entity<AgentRegistryPage>, cx: &mut Context<Self>) -> Self {
+        Self {
+            _page_subscription: cx.observe(&page, |_, _, cx| cx.notify()),
+            page,
+            focus_handle: cx.focus_handle(),
+            selected: 0,
+            moving: None,
+        }
+    }
+
+    fn select_previous(
+        &mut self,
+        _: &menu::SelectPrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(previous) = self.selected.checked_sub(1) {
+            self.select(previous, cx);
+        }
+    }
+
+    fn select_next(&mut self, _: &menu::SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(self.selected + 1, cx);
+    }
+
+    /// Selects another row, carrying the picked up extension along.
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.page.read(cx).intercepting_extensions.len() {
+            return;
+        }
+        if let Some(moving) = self.moving.clone() {
+            move_extension(moving, index < self.selected, &self.page, cx);
+        }
+        self.selected = index;
+        cx.notify();
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        self.moving = match self.moving {
+            Some(_) => None,
+            None => self
+                .page
+                .read(cx)
+                .intercepting_extensions
+                .get(self.selected)
+                .map(|extension| extension.source.clone()),
+        };
+        cx.notify();
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+}
+
+/// Swaps an intercepting extension with its neighbour in the chain. The neighbour is found in
+/// the settings being written, so that moves made in a row apply to the latest order.
+fn move_extension(
+    source: AcpExtensionSource,
+    up: bool,
+    page: &Entity<AgentRegistryPage>,
+    cx: &mut App,
+) {
+    let chained = page
+        .read(cx)
+        .intercepting_extensions
+        .iter()
+        .map(|extension| extension.source.clone())
+        .collect::<Vec<_>>();
+    update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+        if let Some(entries) = settings.acp_extensions.as_mut() {
+            swap_with_neighbour(entries, &chained, &source, up);
+        }
+    });
+}
+
+fn swap_with_neighbour(
+    entries: &mut [AcpExtensionSettingsContent],
+    chained: &[AcpExtensionSource],
+    source: &AcpExtensionSource,
+    up: bool,
+) {
+    let chain = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| chained.iter().any(|chained| is_entry_of(entry, chained)))
+        .map(|(index, entry)| (index, is_entry_of(entry, source)))
+        .collect::<Vec<_>>();
+    let Some(position) = chain.iter().position(|(_, is_moving)| *is_moving) else {
+        return;
+    };
+    let neighbour = if up {
+        position.checked_sub(1)
+    } else {
+        Some(position + 1)
+    };
+    if let (Some((from, _)), Some((to, _))) = (
+        chain.get(position),
+        neighbour.and_then(|neighbour| chain.get(neighbour)),
+    ) {
+        entries.swap(*from, *to);
+    }
+}
+
+fn is_entry_of(entry: &AcpExtensionSettingsContent, source: &AcpExtensionSource) -> bool {
+    match source {
+        AcpExtensionSource::Registry { id, .. } => entry.registry.as_deref() == Some(id.as_str()),
+        AcpExtensionSource::Local { manifest, .. } => {
+            entry.registry.is_none() && entry.manifest.as_ref() == Some(manifest)
+        }
+        AcpExtensionSource::Incomplete => false,
+    }
+}
+
+impl EventEmitter<DismissEvent> for ExtensionOrderModal {}
+
+impl Focusable for ExtensionOrderModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ModalView for ExtensionOrderModal {}
+
+impl Render for ExtensionOrderModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let extensions = self.page.read(cx).intercepting_extensions.clone();
+        let last = extensions.len().saturating_sub(1);
+        let rows = extensions
+            .iter()
+            .enumerate()
+            .map(|(index, extension)| {
+                let is_moving = self.moving.as_ref() == Some(&extension.source);
+                let move_button = |id: &'static str, icon, tooltip, up: bool, disabled| {
+                    let source = extension.source.clone();
+                    let page = self.page.clone();
+                    IconButton::new((id, index), icon)
+                        .icon_size(IconSize::Small)
+                        .disabled(disabled)
+                        .tooltip(Tooltip::text(tooltip))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            move_extension(source.clone(), up, &page, cx);
+                            this.selected = if up {
+                                index.saturating_sub(1)
+                            } else {
+                                index + 1
+                            };
+                            this.moving = None;
+                            cx.notify();
+                        }))
+                };
+                ListItem::new(("extension-order", index))
+                    .rounded()
+                    .spacing(ListItemSpacing::Sparse)
+                    .toggle_state(index == self.selected)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Label::new(format!("{}.", index + 1))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(Label::new(extension.name.clone()))
+                            .when(is_moving, |this| {
+                                this.child(
+                                    Label::new("Moving")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Accent),
+                                )
+                            }),
+                    )
+                    .end_slot(
+                        h_flex()
+                            .gap_1()
+                            .child(move_button(
+                                "extension-order-up",
+                                IconName::ArrowUp,
+                                "Closer to Zed",
+                                true,
+                                index == 0,
+                            ))
+                            .child(move_button(
+                                "extension-order-down",
+                                IconName::ArrowDown,
+                                "Closer to the agent",
+                                false,
+                                index == last,
+                            )),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        v_flex()
+            .id("extension-order-modal")
+            .key_context("ExtensionOrderModal")
+            .w(rems(30.))
+            .elevation_3(cx)
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .child(
+                Modal::new("extension-order", None)
+                    .header(
+                        ModalHeader::new()
+                            .headline("Extension Order")
+                            .description(
+                                "Intercepting extensions see each message in this order: the \
+                                 first is closest to Zed, the last closest to the agent. Press \
+                                 Enter to pick an extension up, the arrows to move it, and Enter \
+                                 to put it down. New connections use this order.",
+                            )
+                            .show_dismiss_button(true),
+                    )
+                    .section(Section::new().child(v_flex().pb_1().children(rows))),
+            )
+    }
+}
+
 impl EventEmitter<ItemEvent> for AgentRegistryPage {}
 
 impl Focusable for AgentRegistryPage {
@@ -1047,5 +1336,49 @@ impl Item for AgentRegistryPage {
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(workspace::item::ItemEvent)) {
         f(*event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_extension_swaps_with_its_neighbour_in_the_chain_only() {
+        let mut entries: Vec<AcpExtensionSettingsContent> = serde_json::from_value(json!([
+            { "registry": "first", "level": "intercept" },
+            { "registry": "reader", "level": "read" },
+            { "manifest": "/second/acp-extension.json", "command": "second" },
+        ]))
+        .unwrap();
+        let first = AcpExtensionSource::Registry {
+            id: "first".into(),
+            level: Some(AcpExtensionLevel::Intercept),
+        };
+        let second = AcpExtensionSource::Local {
+            manifest: "/second/acp-extension.json".into(),
+            command: "second".into(),
+            args: Vec::new(),
+        };
+        let chained = [first.clone(), second.clone()];
+        let order = |entries: &[AcpExtensionSettingsContent]| {
+            entries
+                .iter()
+                .map(|entry| entry.registry.clone().unwrap_or_else(|| "second".into()))
+                .collect::<Vec<_>>()
+        };
+
+        // The read extension in between is skipped.
+        swap_with_neighbour(&mut entries, &chained, &first, false);
+        assert_eq!(order(&entries), ["second", "reader", "first"]);
+
+        // Nothing moves past either end.
+        swap_with_neighbour(&mut entries, &chained, &first, false);
+        swap_with_neighbour(&mut entries, &chained, &second, true);
+        assert_eq!(order(&entries), ["second", "reader", "first"]);
+
+        swap_with_neighbour(&mut entries, &chained, &second, false);
+        assert_eq!(order(&entries), ["first", "reader", "second"]);
     }
 }

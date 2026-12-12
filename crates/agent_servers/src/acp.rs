@@ -10,7 +10,10 @@ mod v2;
 
 use debug_log::AcpDebugLog;
 pub use debug_log::{AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection};
-pub use extensions::{AcpExtensionSource, AcpExtensionsSettings, install_acp_extension};
+pub use extensions::{
+    AcpExtensionSource, AcpExtensionsSettings, InterceptingAcpExtension, install_acp_extension,
+    intercepting_acp_extensions,
+};
 use session_updates::{InboundSessionNotification, InboundSessionUpdate, PendingSessionUpdates};
 pub use terminal_updates::{DecodedTerminalNotification, DecodedTerminalUpdate};
 #[cfg(any(test, feature = "test-support"))]
