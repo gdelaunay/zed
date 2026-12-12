@@ -1,7 +1,7 @@
 use std::rc::{Rc, Weak};
 
 use acp_thread::{AgentConnection, LoadError};
-use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
+use agent_servers::{AcpConnection, AcpDebugMessage, AcpExtensionsSettings, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
 use collections::HashMap;
@@ -9,6 +9,7 @@ use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
 use project::{AgentServerStore, AgentServersUpdated, Project};
+use settings::{Settings as _, SettingsStore};
 use watch::Receiver;
 
 use crate::Agent;
@@ -55,6 +56,8 @@ impl AgentConnectionEntry {
 
 pub enum AgentConnectionEntryEvent {
     NewVersionAvailable(SharedString),
+    /// The connection runs the ACP extensions it started with.
+    AcpExtensionsChanged,
     LoadingStatusChanged(Option<SharedString>),
 }
 
@@ -89,6 +92,8 @@ pub struct AgentConnectionStore {
     entries: HashMap<Agent, Entity<AgentConnectionEntry>>,
     owned_connections: Vec<Weak<dyn AgentConnection>>,
     shutdown: Option<watch::Sender<()>>,
+    /// The ACP extensions new connections run.
+    acp_extensions: AcpExtensionsSettings,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -103,12 +108,15 @@ impl AgentConnectionStore {
             this.shutdown_connections();
             async {}
         });
+        let settings_subscription =
+            cx.observe_global::<SettingsStore>(Self::handle_acp_extensions_changed);
         Self {
             project,
             entries: HashMap::default(),
             owned_connections: Vec::new(),
             shutdown: Some(shutdown),
-            _subscriptions: vec![subscription, quit],
+            acp_extensions: AcpExtensionsSettings::get_global(cx).clone(),
+            _subscriptions: vec![subscription, quit, settings_subscription],
         }
     }
 
@@ -324,6 +332,28 @@ impl AgentConnectionStore {
         cx.notify();
     }
 
+    /// External agents' connections are dropped from the cache, so that new threads start
+    /// with the new extensions and open ones offer to reconnect.
+    fn handle_acp_extensions_changed(&mut self, cx: &mut Context<Self>) {
+        let acp_extensions = AcpExtensionsSettings::get_global(cx);
+        if *acp_extensions == self.acp_extensions {
+            return;
+        }
+        self.acp_extensions = acp_extensions.clone();
+        self.entries.retain(|key, entry| match key {
+            Agent::Custom { .. } => {
+                entry.update(cx, |_, cx| {
+                    cx.emit(AgentConnectionEntryEvent::AcpExtensionsChanged)
+                });
+                false
+            }
+            Agent::NativeAgent => true,
+            #[cfg(any(test, feature = "test-support"))]
+            Agent::Stub => true,
+        });
+        cx.notify();
+    }
+
     fn start_connection(
         &self,
         server: Rc<dyn AgentServer>,
@@ -388,7 +418,7 @@ mod tests {
     use crate::conversation_view::tests::{StubAgentServer, init_test};
     use acp_thread::StubAgentConnection;
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal as _};
     use std::{
         any::Any,
         path::Path,
@@ -470,6 +500,77 @@ mod tests {
             drop(other_view);
             drop(connected);
         }
+    }
+
+    #[gpui::test]
+    async fn test_acp_extensions_change_drops_external_connections(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let external = Agent::Custom {
+            id: "external".into(),
+        };
+        let entry = store.update(cx, |store, cx| {
+            store.request_connection(
+                external.clone(),
+                Rc::new(StubAgentServer::new(StubAgentConnection::new())),
+                cx,
+            );
+            store.request_connection(
+                Agent::Stub,
+                Rc::new(StubAgentServer::new(StubAgentConnection::new())),
+                cx,
+            )
+        });
+        let external_entry = store.read_with(cx, |store, _| store.entries[&external].clone());
+        let changes = Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let changes = changes.clone();
+            cx.subscribe(&external_entry, move |_, event, _| {
+                if let AgentConnectionEntryEvent::AcpExtensionsChanged = event {
+                    changes.set(changes.get() + 1);
+                }
+            })
+        });
+        let update_settings =
+            |cx: &mut TestAppContext, update: fn(&mut settings::SettingsContent)| {
+                cx.update(|cx| {
+                    SettingsStore::update_global(cx, |store, cx| {
+                        store.update_user_settings(cx, update)
+                    })
+                });
+                cx.run_until_parked();
+            };
+
+        update_settings(cx, |settings| {
+            settings.editor.diff_view_style = Some(settings::DiffViewStyle::Unified);
+        });
+        store.read_with(cx, |store, _| {
+            assert!(store.entries.contains_key(&external))
+        });
+        assert_eq!(changes.get(), 0, "other settings leave connections alone");
+
+        update_settings(cx, |settings| {
+            settings.acp_extensions = Some(vec![settings::AcpExtensionSettingsContent {
+                manifest: "/extension/acp-extension.json".into(),
+                command: "/extension/run".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                enabled: None,
+                stall_timeout: None,
+            }]);
+        });
+        store.read_with(cx, |store, _| {
+            assert!(!store.entries.contains_key(&external));
+            assert!(
+                store.entries.contains_key(&Agent::Stub),
+                "Zed's own agent has no extensions"
+            );
+        });
+        assert_eq!(changes.get(), 1);
+        drop(entry);
     }
 
     struct PendingAgentServer {

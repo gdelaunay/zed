@@ -779,6 +779,8 @@ pub struct ThreadView {
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
     pub new_server_version_available: Option<SharedString>,
+    /// The ACP extensions changed since the connection started: reconnecting applies them.
+    pub acp_extensions_changed: bool,
     pub resumed_without_history: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
@@ -1364,6 +1366,7 @@ impl ThreadView {
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
             new_server_version_available: None,
+            acp_extensions_changed: false,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
             _save_task: None,
@@ -13874,7 +13877,6 @@ impl ThreadView {
     }
 
     fn render_new_version_callout(&self, version: &SharedString, cx: &mut Context<Self>) -> Div {
-        let server_view = self.server_view.clone();
         let has_version = !version.is_empty();
         let title = if has_version {
             "New Version Available"
@@ -13882,11 +13884,21 @@ impl ThreadView {
             "Agent Update Available"
         };
         let button_label = if has_version {
-            format!("Update to v{}", version)
+            format!("Update to v{}", version).into()
         } else {
-            "Reconnect".to_string()
+            "Reconnect".into()
         };
+        self.render_reconnect_callout(IconName::Download, title, button_label, cx)
+    }
 
+    fn render_reconnect_callout(
+        &self,
+        icon: IconName,
+        title: &'static str,
+        button_label: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let server_view = self.server_view.clone();
         v_flex().w_full().justify_end().child(
             h_flex()
                 .p_2()
@@ -13900,11 +13912,7 @@ impl ThreadView {
                     h_flex()
                         .flex_1()
                         .gap_1p5()
-                        .child(
-                            Icon::new(IconName::Download)
-                                .color(Color::Accent)
-                                .size(IconSize::Small),
-                        )
+                        .child(Icon::new(icon).color(Color::Accent).size(IconSize::Small))
                         .child(Label::new(title).size(LabelSize::Small)),
                 )
                 .child(
@@ -14644,6 +14652,14 @@ impl Render for ThreadView {
                 },
                 |this, version| this.child(self.render_new_version_callout(&version, cx)),
             )
+            .when(self.acp_extensions_changed, |this| {
+                this.child(self.render_reconnect_callout(
+                    IconName::Info,
+                    "ACP extensions changed: reconnect to apply them",
+                    "Reconnect".into(),
+                    cx,
+                ))
+            })
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
             .child(self.render_message_editor(window, cx))

@@ -1388,6 +1388,14 @@ impl ConversationView {
                         });
                     }
                 }
+                AgentConnectionEntryEvent::AcpExtensionsChanged => {
+                    if let Some(thread) = this.root_thread_view() {
+                        thread.update(cx, |thread, cx| {
+                            thread.acp_extensions_changed = true;
+                            cx.notify();
+                        });
+                    }
+                }
                 AgentConnectionEntryEvent::LoadingStatusChanged(status) => {
                     this.loading_status = status.clone();
                     cx.notify();

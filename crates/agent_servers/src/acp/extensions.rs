@@ -50,10 +50,10 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Data waiting to be written to an instance beyond which it counts as fallen behind.
 const MAX_QUEUED_BYTES: usize = 16 << 20;
 
-#[derive(Clone, Debug, Default, RegisterSetting)]
+#[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
 pub struct AcpExtensionsSettings(pub Vec<AcpExtensionSettings>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AcpExtensionSettings {
     pub manifest: PathBuf,
     pub command: PathBuf,

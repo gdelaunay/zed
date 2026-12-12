@@ -7219,6 +7219,7 @@ Each extension declares its ID and level in a manifest file. A `read` extension 
 - `stall_timeout`: Seconds an intercepting extension may hold a message without output before it is bypassed. Default: `30`, minimum: `1`
 
 An extension that fails to start, exits, stalls, or falls behind is bypassed: the agent keeps working without it, and the thread shows a warning.
+Changes apply to new connections: open threads offer to reconnect.
 This setting is user-only: project settings cannot add extensions.
 In remote projects, extensions run on your machine, not on the remote host.
 
