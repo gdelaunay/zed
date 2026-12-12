@@ -8,7 +8,7 @@ use futures::{
 };
 use gpui::{AsyncApp, Entity};
 use project::{
-    Project,
+    AgentId, Project,
     agent_server_store::{AgentInstallationLease, AgentServerCommand},
 };
 use remote::command::RemoteCommand;
@@ -53,6 +53,7 @@ pub(super) struct StdioProcess {
 }
 
 pub(super) fn spawn_stdio(
+    agent_id: &AgentId,
     project: &Entity<Project>,
     command: AgentServerCommand,
     cx: &AsyncApp,
@@ -138,6 +139,7 @@ pub(super) fn spawn_stdio(
         incoming,
         outgoing,
         local_root,
+        agent_id.clone(),
         project.downgrade(),
         debug_log.clone(),
         cx,
@@ -268,8 +270,13 @@ mod tests {
                 stderr,
                 debug_log,
                 ..
-            } = spawn_stdio(&project, command.clone(), &cx.to_async())
-                .expect("spawn fresh transport");
+            } = spawn_stdio(
+                &AgentId::new("test"),
+                &project,
+                command.clone(),
+                &cx.to_async(),
+            )
+            .expect("spawn fresh transport");
             let stderr_task = cx.background_executor.spawn(stderr);
             let params = serde_json::json!({ "attempt": attempt });
             let request = serde_json::json!({

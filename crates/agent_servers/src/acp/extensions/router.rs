@@ -38,6 +38,9 @@ pub(crate) enum Port {
 pub(crate) enum Output {
     ToClient(String),
     ToAgent(String),
+    /// An `act` instance's request to one of the methods Zed offers extensions. Zed's response
+    /// comes back through [`Router::from_client`].
+    ToHost(String),
     ToInstance {
         index: usize,
         port: Port,
@@ -63,6 +66,8 @@ pub(crate) enum Output {
 /// only ones an `act` extension may answer.
 const USER_ANSWERED: [&str; 2] = ["session/request_permission", "elicitation/create"];
 const ROUTER_ID_PREFIX: &str = "acp-ext:";
+/// Methods Zed offers extensions: `_zed.dev/<method>` requests toward the client.
+pub(crate) const HOST_METHOD_PREFIX: &str = "_zed.dev/";
 /// Contests remembered at most: a client that never answers would otherwise grow them forever.
 const MAX_CONTESTS: usize = 1000;
 
@@ -559,7 +564,17 @@ impl Router {
         }
         let author = author.or_else(|| self.author_of(&message));
         self.copy(Port::Agent, &message, author, out);
-        out.push(Output::ToClient(message.line));
+        // Zed's own methods are for extensions: the agent's requests to them reach the client.
+        let for_host = message.kind() == Kind::Request
+            && self.authored.contains_key(&message.key())
+            && message
+                .method()
+                .is_some_and(|method| method.starts_with(HOST_METHOD_PREFIX));
+        out.push(if for_host {
+            Output::ToHost(message.line)
+        } else {
+            Output::ToClient(message.line)
+        });
     }
 
     /// Tap copies, as delivered: toward the agent on the client port, toward the client on the
@@ -1258,6 +1273,30 @@ mod tests {
         assert_eq!(
             router.from_client(response(parse(sent)["id"].clone()), now),
             [to_instance(0, Port::Client, &response(3))]
+        );
+    }
+
+    #[test]
+    fn zed_methods_are_served_to_extensions_only() {
+        let mut router = router(&[Level::Act]);
+        let now = Instant::now();
+        let outputs =
+            router.from_instance(0, Port::Client, request(3, "_zed.dev/list_threads"), now);
+        let [Output::ToHost(sent)] = outputs.as_slice() else {
+            panic!("unexpected outputs {outputs:?}");
+        };
+        assert_eq!(
+            router.from_client(response(parse(sent)["id"].clone()), now),
+            [to_instance(0, Port::Client, &response(3))]
+        );
+
+        let from_agent = request(5, "_zed.dev/list_threads");
+        assert_eq!(
+            router.from_agent(from_agent.clone(), now),
+            [
+                to_instance(0, Port::Agent, &from_agent),
+                Output::ToClient(from_agent)
+            ]
         );
     }
 

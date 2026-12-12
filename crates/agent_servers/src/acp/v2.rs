@@ -244,7 +244,7 @@ impl AcpV2Connection {
             stderr,
             debug_log,
             extension_events,
-        } = transport::spawn_stdio(&project, command, cx)?;
+        } = transport::spawn_stdio(&agent_id, &project, command, cx)?;
         let mut child = transport::OwnedChild(child);
         let status = child.exit_status(installation_lease);
         let stderr_task = cx

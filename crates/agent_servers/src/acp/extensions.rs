@@ -23,9 +23,9 @@ use futures::{
     io::BufReader,
     stream::BoxStream,
 };
-use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, Global, Task, WeakEntity};
 use project::{
-    AgentRegistryStore, Project, ProjectEnvironment, RegistryExtension,
+    AgentId, AgentRegistryStore, Project, ProjectEnvironment, RegistryExtension,
     agent_server_store::{
         AgentInstallationLease, AgentServerCommand, ResolvedAgentServerCommand,
         install_registry_extension,
@@ -33,7 +33,7 @@ use project::{
 };
 use router::{Level, Output, Port, Router};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use settings::{AcpExtensionLevel, AcpExtensionOnFailure, RegisterSetting, Settings};
 use std::{
     cell::RefCell,
@@ -338,6 +338,7 @@ pub(super) fn wrap(
     incoming: Lines,
     outgoing: LineSink,
     cwd: Option<PathBuf>,
+    agent_id: AgentId,
     project: WeakEntity<Project>,
     debug_log: AcpDebugLog,
     cx: &AsyncApp,
@@ -362,6 +363,13 @@ pub(super) fn wrap(
     let executor = cx.background_executor().clone();
     let (client_tx, client_rx) = mpsc::unbounded::<String>();
     let (to_client, from_router) = mpsc::unbounded::<io::Result<String>>();
+    let (to_host, host_requests) = mpsc::unbounded::<String>();
+    let (host_responses_tx, host_responses) = mpsc::unbounded::<String>();
+    cx.spawn({
+        let project = project.clone();
+        async move |cx| serve_host(host_requests, host_responses_tx, agent_id, project, cx).await
+    })
+    .detach();
     // The flow waits in the channels while extensions are installed and started. Installing
     // goes through the project's stores, on the foreground; launching reads manifests and
     // creates endpoints, file system work kept off the foreground.
@@ -408,6 +416,8 @@ pub(super) fn wrap(
                     to_client,
                     thread_events: thread_events_tx,
                     debug_log,
+                    to_host,
+                    host_responses,
                 };
                 run(instances, not_started, edges, executor).await;
             })
@@ -419,6 +429,76 @@ pub(super) fn wrap(
         incoming: from_router.boxed(),
         outgoing: Box::pin(outgoing),
         thread_events,
+    }
+}
+
+/// A request from an extension to one of the `_zed.dev/` methods Zed offers extensions.
+pub struct AcpExtensionHostRequest {
+    /// The agent of the extension's connection.
+    pub agent_id: AgentId,
+    pub project: WeakEntity<Project>,
+    /// The method, without its `_zed.dev/` prefix.
+    pub method: String,
+    pub params: Value,
+}
+
+/// Serves a request, or returns `None` for a method Zed does not offer.
+type HostHandler = Rc<dyn Fn(AcpExtensionHostRequest, &mut App) -> Option<Task<Result<Value>>>>;
+
+struct GlobalAcpExtensionHost(HostHandler);
+
+impl Global for GlobalAcpExtensionHost {}
+
+/// Sets what serves the methods Zed offers extensions, which lives in a crate above this one.
+pub fn set_acp_extension_host(
+    handler: impl Fn(AcpExtensionHostRequest, &mut App) -> Option<Task<Result<Value>>> + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(GlobalAcpExtensionHost(Rc::new(handler)));
+}
+
+/// Serves the extensions' requests to Zed until the connection ends.
+async fn serve_host(
+    mut requests: mpsc::UnboundedReceiver<String>,
+    responses: mpsc::UnboundedSender<String>,
+    agent_id: AgentId,
+    project: WeakEntity<Project>,
+    cx: &mut AsyncApp,
+) {
+    while let Some(line) = requests.next().await {
+        let Ok(Value::Object(mut message)) = serde_json::from_str(&line) else {
+            continue;
+        };
+        let id = message.remove("id").unwrap_or_default();
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .and_then(|method| method.strip_prefix(router::HOST_METHOD_PREFIX))
+            .unwrap_or_default()
+            .to_string();
+        let request = AcpExtensionHostRequest {
+            agent_id: agent_id.clone(),
+            project: project.clone(),
+            method,
+            params: message.remove("params").unwrap_or(Value::Null),
+        };
+        let task = cx.update(|cx| {
+            let host = cx.try_global::<GlobalAcpExtensionHost>()?.0.clone();
+            host(request, cx)
+        });
+        let outcome = match task {
+            Some(task) => task.await.map_err(|error| (-32603, format!("{error:#}"))),
+            None => Err((-32601, "Method not found".to_string())),
+        };
+        let response = match outcome {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message },
+            }),
+        };
+        responses.unbounded_send(response.to_string()).ok();
     }
 }
 
@@ -697,6 +777,9 @@ struct Edges {
     to_client: mpsc::UnboundedSender<io::Result<String>>,
     thread_events: mpsc::UnboundedSender<ThreadEvent>,
     debug_log: AcpDebugLog,
+    /// Requests to the methods Zed offers extensions, and Zed's responses.
+    to_host: mpsc::UnboundedSender<String>,
+    host_responses: mpsc::UnboundedReceiver<String>,
 }
 
 struct Connection {
@@ -705,6 +788,7 @@ struct Connection {
     to_client: mpsc::UnboundedSender<io::Result<String>>,
     /// `None` once the client is done: the agent's input is then closed.
     to_agent: Option<mpsc::UnboundedSender<String>>,
+    to_host: mpsc::UnboundedSender<String>,
     thread_events: mpsc::UnboundedSender<ThreadEvent>,
     /// Why the connection closes: an extension that closes it on failure failed.
     closing: Option<String>,
@@ -717,6 +801,9 @@ impl Connection {
             match output {
                 Output::ToClient(line) => {
                     self.to_client.unbounded_send(Ok(line)).ok();
+                }
+                Output::ToHost(line) => {
+                    self.to_host.unbounded_send(line).ok();
                 }
                 Output::ToAgent(line) => {
                     if let Some(to_agent) = &self.to_agent {
@@ -805,6 +892,8 @@ async fn run(
         to_client,
         thread_events,
         debug_log,
+        to_host,
+        mut host_responses,
     } = edges;
 
     // Each port yields its lines, then `None` once closed. The output of `read` instances is
@@ -863,6 +952,7 @@ async fn run(
         instances: running,
         to_client,
         to_agent: Some(to_agent),
+        to_host,
         thread_events,
         closing,
     };
@@ -884,6 +974,11 @@ async fn run(
                     connection.to_agent = None;
                     continue;
                 }
+            },
+            // Zed answers the extensions' requests to it as the client would.
+            line = host_responses.next() => match line {
+                Some(line) => connection.router.from_client(line, now),
+                None => continue,
             },
             event = events.next() => match event {
                 Some(Event::Instance(index, port, Some(line))) => {
@@ -976,6 +1071,8 @@ mod tests {
         agent_in: mpsc::UnboundedReceiver<String>,
         thread_events: mpsc::UnboundedReceiver<ThreadEvent>,
         debug_log: AcpDebugLog,
+        host_requests: mpsc::UnboundedReceiver<String>,
+        host: mpsc::UnboundedSender<String>,
         _routing: Task<()>,
     }
 
@@ -992,6 +1089,8 @@ mod tests {
         let (to_client, from_router) = mpsc::unbounded();
         let (thread_events_tx, thread_events) = mpsc::unbounded();
         let debug_log = AcpDebugLog::default();
+        let (to_host, host_requests) = mpsc::unbounded();
+        let (host, host_responses) = mpsc::unbounded();
         let edges = Edges {
             agent_lines: agent_lines.boxed(),
             agent_sink: Box::pin(agent_sink),
@@ -999,6 +1098,8 @@ mod tests {
             to_client,
             thread_events: thread_events_tx,
             debug_log: debug_log.clone(),
+            to_host,
+            host_responses,
         };
         TestEdges {
             client,
@@ -1007,6 +1108,8 @@ mod tests {
             agent_in,
             thread_events,
             debug_log,
+            host_requests,
+            host,
             _routing: executor.spawn(run(instances, not_started, edges, executor.clone())),
         }
     }
@@ -1161,6 +1264,60 @@ mod tests {
             edges.debug_log.trailing_stderr().as_deref(),
             Some("ACP extension missing did not start: connection closed")
         );
+    }
+
+    #[gpui::test]
+    async fn zed_answers_an_extensions_request_to_it(cx: &mut TestAppContext) {
+        let (instance, mut fake) = fake_instance(Level::Act, 0);
+        let mut edges = connect(vec![instance], Vec::new(), cx);
+        let (requests, host_requests) = mpsc::unbounded();
+        let (responses, mut host_responses) = mpsc::unbounded();
+        cx.update(|cx| {
+            set_acp_extension_host(
+                |request, _| {
+                    (request.method == "list_threads")
+                        .then(|| Task::ready(Ok(json!({ "threads": [] }))))
+                },
+                cx,
+            )
+        });
+        let project = WeakEntity::new_invalid();
+        cx.spawn(async move |mut cx| {
+            serve_host(
+                host_requests,
+                responses,
+                AgentId::new("agent"),
+                project,
+                &mut cx,
+            )
+            .await
+        })
+        .detach();
+
+        let request = |id: u64, method: &str| {
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} }).to_string()
+        };
+        fake.client_out
+            .unbounded_send(Ok(request(1, "_zed.dev/list_threads")))
+            .unwrap();
+        requests
+            .unbounded_send(edges.host_requests.next().await.unwrap())
+            .unwrap();
+        edges
+            .host
+            .unbounded_send(host_responses.next().await.unwrap())
+            .unwrap();
+        let answer: Value = serde_json::from_str(&fake.client_in.next().await.unwrap()).unwrap();
+        assert_eq!(
+            answer,
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "threads": [] } })
+        );
+
+        requests
+            .unbounded_send(request(2, "_zed.dev/unknown"))
+            .unwrap();
+        let answer: Value = serde_json::from_str(&host_responses.next().await.unwrap()).unwrap();
+        assert_eq!(answer["error"]["code"], -32601);
     }
 
     #[test]

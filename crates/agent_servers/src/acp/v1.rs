@@ -594,7 +594,7 @@ impl AcpConnection {
             stderr,
             debug_log,
             extension_events,
-        } = transport::spawn_stdio(&project, command, cx)?;
+        } = transport::spawn_stdio(&agent_id, &project, command, cx)?;
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
         // v1 agents do not report their activity: threads track the turns extensions start.
