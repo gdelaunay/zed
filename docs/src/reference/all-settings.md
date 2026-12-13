@@ -7230,6 +7230,7 @@ A registry extension is downloaded and updated like a registry agent:
 - `on_failure`: What happens when the extension fails: `bypass`, the agent goes on without it, or `close`, the connection closes. Default: `bypass`
 
 An extension that fails to start, exits, stalls, or falls behind is bypassed: the agent keeps working without it, and the thread shows a warning. With `"on_failure": "close"`, the connection closes instead, and the thread shows the agent as stopped, with the reason.
+An extension is told about its connection through two environment variables: `ACP_EXTENSION_AGENT_PORT` is where its agent port is, and `ACP_EXTENSION_AGENT_ID` is the ID Zed gives the agent of that connection. Nothing in the conversation carries that ID, so an extension that acts per agent reads it from its environment.
 Changes apply to new connections: open threads offer to reconnect.
 This setting is user-only: project settings cannot add extensions.
 In remote projects, extensions are installed and run on your machine, not on the remote host.

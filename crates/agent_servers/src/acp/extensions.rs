@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use settings::{AcpExtensionLevel, AcpExtensionOnFailure, RegisterSetting, Settings};
 use std::{
     cell::RefCell,
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
     pin::Pin,
@@ -365,6 +366,7 @@ pub(super) fn wrap(
     let (to_client, from_router) = mpsc::unbounded::<io::Result<String>>();
     let (to_host, host_requests) = mpsc::unbounded::<String>();
     let (host_responses_tx, host_responses) = mpsc::unbounded::<String>();
+    let instance_agent_id = agent_id.clone();
     cx.spawn({
         let project = project.clone();
         async move |cx| serve_host(host_requests, host_responses_tx, agent_id, project, cx).await
@@ -391,6 +393,7 @@ pub(super) fn wrap(
                             entry,
                             installed,
                             cwd.as_ref(),
+                            &instance_agent_id,
                             &debug_log,
                             &runtime,
                             &executor,
@@ -595,11 +598,35 @@ struct Process {
     _installation_lease: Option<AgentInstallationLease>,
 }
 
+/// An instance's environment: the entry's own first, Zed's connection variables on top of it — a
+/// settings entry must not point an instance at another connection's port or agent. The agent id
+/// is the client's name for the agent of this connection; nothing on the flow carries it.
+fn instance_command(
+    extension_command: &AgentServerCommand,
+    cwd: Option<&PathBuf>,
+    agent_id: &AgentId,
+    port: &OsString,
+) -> std::process::Command {
+    let builder = ShellBuilder::new(&Shell::System, cfg!(windows))
+        .non_interactive()
+        .literal_args();
+    let path = extension_command.path.display().to_string();
+    let mut command = builder.build_std_command(Some(path), &extension_command.args);
+    command.envs(extension_command.env.clone().unwrap_or_default());
+    command.env("ACP_EXTENSION_AGENT_PORT", port);
+    command.env("ACP_EXTENSION_AGENT_ID", agent_id.as_ref());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command
+}
+
 /// Starts a local extension, or a registry one once `installed`.
 fn launch(
     entry: &AcpExtensionSettings,
     installed: Option<Installed>,
     cwd: Option<&PathBuf>,
+    agent_id: &AgentId,
     debug_log: &AcpDebugLog,
     runtime: &port::Runtime,
     executor: &BackgroundExecutor,
@@ -631,16 +658,8 @@ fn launch(
     };
     let level = Level::from(level);
     let endpoint = port::Endpoint::new(runtime)?;
-    let builder = ShellBuilder::new(&Shell::System, cfg!(windows))
-        .non_interactive()
-        .literal_args();
     let path = extension_command.path.display().to_string();
-    let mut command = builder.build_std_command(Some(path.clone()), &extension_command.args);
-    command.envs(extension_command.env.unwrap_or_default());
-    command.env("ACP_EXTENSION_AGENT_PORT", endpoint.path());
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
+    let command = instance_command(&extension_command, cwd, agent_id, &endpoint.path());
     let mut child = Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())
         .with_context(|| format!("{id}: cannot start {path}"))?;
     let stdin = child.stdin.take().context("no stdin")?;
@@ -1318,6 +1337,51 @@ mod tests {
             .unwrap();
         let answer: Value = serde_json::from_str(&host_responses.next().await.unwrap()).unwrap();
         assert_eq!(answer["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn an_instance_starts_with_its_agent_port_and_id() {
+        let command = instance_command(
+            &AgentServerCommand {
+                path: PathBuf::from("node"),
+                args: vec!["extension.js".into()],
+                env: Some(HashMap::from_iter([(
+                    "ZRA_LANG".to_string(),
+                    "fr".to_string(),
+                )])),
+            },
+            None,
+            &AgentId::new("claude-acp"),
+            &OsString::from("/run/acp-ext/agent.sock"),
+        );
+        let given: HashMap<String, Option<String>> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            given
+                .get("ACP_EXTENSION_AGENT_ID")
+                .and_then(|value| value.as_deref()),
+            Some("claude-acp"),
+            "the agent of this connection"
+        );
+        assert_eq!(
+            given
+                .get("ACP_EXTENSION_AGENT_PORT")
+                .and_then(|value| value.as_deref()),
+            Some("/run/acp-ext/agent.sock"),
+            "where the instance connects"
+        );
+        assert_eq!(
+            given.get("ZRA_LANG").and_then(|value| value.as_deref()),
+            Some("fr"),
+            "the entry's own env goes through"
+        );
     }
 
     #[test]
