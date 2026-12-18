@@ -1,0 +1,67 @@
+name: Release binaries
+
+# Builds the release binaries of a pushed tag and attaches them to the tag's
+# release (script/ci-release-asset.mjs picks the right API for the forge it
+# runs on). No third-party action, node for the attach script only.
+#
+# This file exists twice, on purpose: GitHub reads .github/workflows, but
+# Forgejo reads only .forgejo/workflows once that directory exists — keep both
+# copies in sync.
+#
+# Fork only, never part of an upstream PR.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    env:
+      # The Debian runner's gcc 12 rejects libwebrtc's Network() redeclaration;
+      # -Wno-changes-meaning only exists since gcc 13.
+      CXXFLAGS: -fpermissive
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # script/linux: Zed's own dependency script (system libs + rustup).
+      - name: System dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./script/linux
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Toolchain
+        shell: bash
+        run: rustup target add ${{ matrix.target }}
+      # The build directory is tens of GB: only the downloaded crates are cached.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: binaries-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: binaries-${{ runner.os }}-
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Attach the binary to the release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          exe="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          cp "target/${{ matrix.target }}/release/zed${exe}" "dist/zed-${GITHUB_REF_NAME}-${{ matrix.target }}${exe}"
+          node script/ci-release-asset.mjs --file "dist/zed-${GITHUB_REF_NAME}-${{ matrix.target }}${exe}"

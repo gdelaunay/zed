@@ -14,6 +14,9 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       PACKAGES: -p agent_servers -p acp_thread -p settings_content -p settings -p settings_ui
+      # gcc 12 (Debian runner) rejects libwebrtc's Network() redeclaration;
+      # -Wno-changes-meaning only exists since gcc 13.
+      CXXFLAGS: -fpermissive
     steps:
       - uses: actions/checkout@v4
       - name: System dependencies and Rust
