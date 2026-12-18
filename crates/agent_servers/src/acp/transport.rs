@@ -196,7 +196,6 @@ mod tests {
     use super::*;
     use crate::acp::AcpDebugMessageContent;
     use collections::HashMap;
-    use futures::SinkExt as _;
     use gpui::TestAppContext;
 
     #[gpui::test]

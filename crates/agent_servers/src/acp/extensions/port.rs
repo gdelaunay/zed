@@ -247,13 +247,14 @@ mod tests {
         cx.executor().allow_parking();
         let endpoint = Endpoint::new(&runtime(cx)).expect("create endpoint");
         let path = endpoint.path();
+        let (done, received) = futures::channel::oneshot::channel();
         let extension = std::thread::spawn(move || {
             let mut stream = connect(&path).expect("connect");
             stream.write_all(b"from extension\n").expect("write");
             let mut reader = std::io::BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).expect("read");
-            line
+            done.send(line).ok();
         });
 
         let queued = Arc::new(AtomicUsize::new("from zed".len()));
@@ -273,8 +274,11 @@ mod tests {
             .writer
             .unbounded_send("from zed".to_string())
             .expect("send");
-        let received = extension.join().expect("extension thread");
+        // Await the line instead of joining: on Unix the writer runs on the test's executor,
+        // which a blocking join would stall.
+        let received = received.await.expect("extension answered");
         assert_eq!(received, "from zed\n");
+        extension.join().expect("extension thread");
         assert_eq!(queued.load(Ordering::Relaxed), 0);
     }
 
